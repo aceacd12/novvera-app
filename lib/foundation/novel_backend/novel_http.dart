@@ -54,15 +54,16 @@ String normalizeNovelImageUrl(String url) {
   return u;
 }
 
-/// Wenku8 cover: CDN is incomplete for many books (404). Use a custom scheme
-/// resolved via App API `action=book&do=cover` in [ImageDownloader].
+/// Wenku8 cover: the v2 API no longer serves covers, so this resolves to the
+/// image CDN inside [ImageDownloader] (see `Wenku8Client.fetchCoverBytes`).
 String wenku8CoverUrl(String aid) {
   final id = int.tryParse(aid);
   if (id == null) return '';
   return 'novvera://wenku8/cover/$id';
 }
 
-/// Legacy CDN path (may 404). Kept for diagnostics / migration.
+/// Same CDN path `fetchCoverBytes` uses. Returns 404 for books that have no
+/// cover on the CDN; kept for diagnostics / migration.
 String wenku8CoverCdnUrl(String aid) {
   final id = int.tryParse(aid);
   if (id == null) return '';

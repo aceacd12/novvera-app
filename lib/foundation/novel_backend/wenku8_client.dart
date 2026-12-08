@@ -807,13 +807,37 @@ class Wenku8Client {
     }
   }
 
-  /// Cover JPEG via official App relay (`action=book&do=cover`).
+  /// Cover JPEG.
+  ///
+  /// The v2 API dropped `action=book&do=cover` (it answers 200 with an empty
+  /// body), so covers are pulled straight from the image CDN. The layout is
+  /// `image/<aid ~/ 1000>/<aid>/<aid>s.jpg`; `<aid>.jpg` (no suffix) 404s.
   Future<Uint8List> fetchCoverBytes(String aid) async {
-    final bytes = await _appApiBytes('action=book&do=cover&aid=$aid&t=0');
-    if (bytes.length < 8 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
-      throw Exception('wenku8 cover is not JPEG (aid=$aid, len=${bytes.length})');
+    final id = int.tryParse(aid);
+    if (id == null || id <= 0) {
+      throw Exception('wenku8 cover: bad aid ($aid)');
     }
-    return bytes;
+    final url = 'https://img.wenku8.com/image/${id ~/ 1000}/$id/${id}s.jpg';
+    try {
+      final res = await _dio.get<List<int>>(
+        url,
+        options: Options(
+          responseType: ResponseType.bytes,
+          headers: {'User-Agent': _htmlUa},
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      );
+      final bytes = Uint8List.fromList(res.data ?? const []);
+      if (bytes.length < 8 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+        throw Exception(
+          'wenku8 cover is not JPEG (aid=$aid, HTTP ${res.statusCode}, '
+          'len=${bytes.length})',
+        );
+      }
+      return bytes;
+    } on DioException catch (e) {
+      throw Exception('wenku8 cover failed: $e');
+    }
   }
 
   String _xmlAttr(String tag, String name) {
