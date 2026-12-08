@@ -18,7 +18,8 @@ void main() {
       nowMs: 1700000000000,
     );
 
-    expect(env.length, 109);
+    // 5 (header) + 12 (IV) + 109 (GCM output for a 93-byte plaintext block).
+    expect(env.length, 126);
     expect(
       _hex(env),
       '0100c90200'
