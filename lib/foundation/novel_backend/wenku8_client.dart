@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart';
+import 'package:meta/meta.dart';
 import 'package:novvera/foundation/app.dart';
 import 'package:novvera/foundation/consts.dart';
 import 'package:novvera/foundation/log.dart';
@@ -577,6 +578,19 @@ Uint8List _wkSeal(
 
   return _wkCat([hdr, ivb, out]);
 }
+
+/// Test hook: seals [plain] with a pinned IV / timestamp so the output is
+/// deterministic. Production traffic goes through [_wkSeal] from
+/// [_appApiBytes]; this only exists so the port can be checked against a
+/// known-answer vector (see `test/wenku8_v2_test.dart`).
+@visibleForTesting
+Uint8List debugSealV2(
+  String plain, {
+  required Uint8List iv,
+  required int nowMs,
+  int padLen = 0,
+}) =>
+    _wkSeal(plain, iv: iv, nowMs: nowMs, padLen: padLen);
 
 /// Dart-side wenku8 client.
 ///
