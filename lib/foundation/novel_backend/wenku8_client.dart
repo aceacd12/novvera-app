@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart';
+import 'package:meta/meta.dart';
 import 'package:novvera/foundation/app.dart';
 import 'package:novvera/foundation/consts.dart';
 import 'package:novvera/foundation/log.dart';
@@ -12,11 +13,11 @@ import 'package:novvera/foundation/novel_backend/novel_http.dart';
 import 'package:novvera/network/app_dio.dart';
 import 'package:novvera/network/cloudflare.dart';
 import 'package:novvera/utils/io.dart';
+import 'package:pointycastle/export.dart' as pc;
 
 const _base = 'https://www.wenku8.net';
-const _relay = 'https://wenku8-relay.mewx.org/';
-const _apiAppVer = '1.29';
-const _apiAppCode = 'digital-bento';
+/// Official App v2 endpoint — binary envelope, no relay.
+const _v2Api = 'https://mewx-android.wenku8.app/v2/api';
 /// Official App relay — must stay Dalvik; Chrome UA breaks the API.
 const _apiUa =
     'Dalvik/2.1.0 (Linux; U; Android 13; Pixel 6 Build/TQ3A.230805.001)';
@@ -145,6 +146,452 @@ List<String> parseWenku8NovelContent(String raw) {
   return result;
 }
 
+// -----------------------------------------------------------------------------
+// v2 envelope crypto (official APK 2.3.0 / versionCode 113)
+//
+//   body = 01 00 c9 <chan> 00 || IV(12) || sboxLayer(AES-256-GCM(IN))
+//
+//   R3     = SHA256("org.mewx.wenku8" || 00 || SHA256(cert) || D5)
+//   master = HMAC(HMAC(R3, D7A||SHA256(lut)||KEYC), "wk8-rne-epoch-"||00||c9 02||01)
+//   seed   = HMAC(HMAC(IV, master), "req|" || hdr || IV || UA || 01)
+//   GCM: key=seed, nonce=IV, aad = hdr || IV || UA   (no "req|" here)
+//   IN   = ts(8 BE) || ver(4 BE) || SHA256("")(32) || len(4 BE) || text || 00 || K || random(K)
+//
+//   out[17+i] = SBOX[ blk(IV||0000, (i>>4)+1)[i & 15] ^ data[(i + rbx) % n] ]
+//   rbx       = u32le(blk(IV||0000, 0)[0..4]) % n
+// -----------------------------------------------------------------------------
+
+const _wkM = 0xFFFFFFFF;
+const _wkUa = 'wenku8-android:prod:v2|/v2/api';
+const _wkPkg = 'org.mewx.wenku8';
+const _wkD5 =
+    '81b9bf048177fca3ce53cb4fb48ce0f32d5ccb1ffaeddc22dfd9193c514ce125';
+const _wkD7a =
+    '2bce9e441d282b4699396e417b4ee223f5ecb6e2d3529a6c2e78cbca40a59533';
+const _wkKeyC =
+    '47c3d1f84d971cb2278886bf407e2f84245fb05aae3b34e1014539aa0f23b2cd';
+
+/// `blk` state / key — hard-coded in libmewx.so.
+const _wkSt =
+    '26ae292080f238931964e85f95be339d01d087b54ef409384d11fe50c9802f5e';
+const _wkKk =
+    '4ffbe7cab55fed8a87e5e353b7c52e178ffa6873218421b5f58fd92853301ee9';
+
+/// AES S-box, generated at runtime by the official library and dumped here.
+const _wkSboxHex =
+    '14e88efb861fed4892a4f69fc5e165767db1335c407e2242844cefd9c747d24d'
+    '0b2196cf79d345828957c156dbca4aff5b39b595b2c9d05874d6815fd5da13f2'
+    '43bf49a026593e876f9ab77fad7317e0a3bbee61e3241d12a829c8aa0ace7802'
+    '7194a25a912b250fae6038a7a990bd1998f5e40e8bd81b9d35ac2388de3d80ec'
+    '6bb81a5550b9528c30180df9f41ef009c377b0d71ccc04363bc0832044997ca1'
+    'f17032bc636d67e7625dfd72052fcb6931e568542cab15fadc9c8dcdb48afc11'
+    'c2972da56e6a1001e22af7062eea083f7bc628f84f4eb3e9d4d18fa6930307fe'
+    '6c669be641ebba7a00be37645327df750c4b469e3ac4af5185f33c16dd5eb634';
+
+/// Signing certificate of the official APK (765 bytes).
+const _wkCertB64 =
+    'MIIC+TCCAeGgAwIBAgIEE9+w+DANBgkqhkiG9w0BAQsFADAtMQ0wCwYDVQQKEwRNZXdY'
+    'MQ0wCwYDVQQLEwRNZXdYMQ0wCwYDVQQDEwRNZXdYMB4XDTE0MTAwODE2MTIxM1oXDTQ0'
+    'MDkzMDE2MTIxM1owLTENMAsGA1UEChMETWV3WDENMAsGA1UECxMETWV3WDENMAsGA1UE'
+    'AxMETWV3WDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALtvYofrEdOXye/H'
+    'KX7vK8I20TFwCf8r5DE874YwZGOgwmDPw2vwAxgPMPl3xfj1SAk6r/3EuDEX8rNSxulR'
+    '6MpQUpHL8QnwO1m2zay7KeTFeAaEBtSrfA17548tQPh2OhGPpKdsm0fzEG1kDLgw6xpD'
+    'YUzYMihwiKJvkocuDa8+aX9Ko571IAoO+1vlyQHiGEM2LqMUhlSeUFHyFhG3DahaPa0r+w'
+    'lGRkncxuObEspbahtxYQDGSbrEU8jf/QMKw9WgB1TigtZgAhNVaYvvaDLE47JYE3dm7h'
+    '7fklcbR4zR6FBe5QSUH9D4SaFP6LvSFHs33Kw+n5hWVWGQdoGyO4kCAwEAAaMhMB8wHQYD'
+    'VR0OBBYEFAJ+u+nwV1vTrMVcEPkLrJ2U3khzMA0GCSqGSIb3DQEBCwUAA4IBAQCaBv+M'
+    'DYh37JxvYl+g2OahSPCZ4J/Eeq6j1ZsOi5DtK/BVJbpTsMEpBH2oFSMegsCXrwMPVIbB'
+    'qlMlI2cdrED1fMsHUy/LmHKX1zEPISslXJsIszeYVXfP07x5omasmzAhkf6o6l27+4m2'
+    'o+awQA5eM1sElXrBXXY3dX2crTEDDSyrx4LIV3RW89y403oxRUvm+l0GTgfoygUbQTfER'
+    'aFzkaoJHRi0wm9+u2kWOFeffbl2rmHXTOVviWxvEKDcVynZYWM1ZBm44aON9AVzf3Rsk'
+    'Ov5uRqQ7nuDu4wvuoqYEab5KwdwSHZMoXwfGrWu7qJqXGLwCkhnBzsTrA8HZ2n2';
+
+/// `assets/wk8_lut.bin` (2048 bytes) from the official APK.
+const _wkLutB64 =
+    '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'
+    'GShICeDKWY=';
+
+Uint8List _wkHex(String s) {
+  final out = Uint8List(s.length ~/ 2);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = int.parse(s.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
+final Uint8List _wkStBytes = _wkHex(_wkSt);
+final Uint8List _wkKkBytes = _wkHex(_wkKk);
+final Uint8List _wkSbox = _wkHex(_wkSboxHex);
+final Uint8List _wkCert = base64.decode(_wkCertB64);
+final Uint8List _wkLut = base64.decode(_wkLutB64);
+final Uint8List _wkD5Bytes = _wkHex(_wkD5);
+final Uint8List _wkD7aBytes = _wkHex(_wkD7a);
+final Uint8List _wkKeyCBytes = _wkHex(_wkKeyC);
+
+/// `master` never changes — derive it once.
+final Uint8List _wkMaster = () {
+  final r3 = _wkSha(_wkCat([
+    utf8.encode(_wkPkg),
+    [0],
+    _wkSha(_wkCert),
+    _wkD5Bytes,
+  ]));
+  final d7 = _wkCat([_wkD7aBytes, _wkSha(_wkLut), _wkKeyCBytes]);
+  final label = _wkCat([
+    utf8.encode('wk8-rne-epoch-'),
+    [0, 0xc9, 0x02],
+  ]);
+  return _wkHmac(_wkHmac(r3, d7), _wkCat([label, [1]]));
+}();
+
+Uint8List _wkSha(List<int> d) => Uint8List.fromList(sha256.convert(d).bytes);
+
+Uint8List _wkHmac(List<int> k, List<int> d) =>
+    Uint8List.fromList(Hmac(sha256, k).convert(d).bytes);
+
+int _wkRol(int x, int n) => ((x << n) | (x >> (32 - n))) & _wkM;
+
+Uint8List _wkCat(List<List<int>> parts) {
+  var total = 0;
+  for (final p in parts) {
+    total += p.length;
+  }
+  final out = Uint8List(total);
+  var o = 0;
+  for (final p in parts) {
+    out.setRange(o, o + p.length, p);
+    o += p.length;
+  }
+  return out;
+}
+
+/// Custom ARX keystream block (see the .so at file offset 0xdd20).
+/// Only the first 12 bytes of [input] are consumed.
+Uint8List _wkBlk(Uint8List input, int ctr) {
+  int w(Uint8List b, int i) =>
+      b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
+
+  final s0 = w(_wkStBytes, 0), s1 = w(_wkStBytes, 4);
+  final s2 = w(_wkStBytes, 8), s3 = w(_wkStBytes, 12);
+  final s4 = w(_wkStBytes, 16), s5 = w(_wkStBytes, 20);
+  final s6 = w(_wkStBytes, 24), s7 = w(_wkStBytes, 28);
+  final k0 = w(_wkKkBytes, 0), k1 = w(_wkKkBytes, 4);
+  final k2 = w(_wkKkBytes, 8), k3 = w(_wkKkBytes, 12);
+  final k4 = w(_wkKkBytes, 16), k5 = w(_wkKkBytes, 20);
+  final k6 = w(_wkKkBytes, 24), k7 = w(_wkKkBytes, 28);
+  final i0 = w(input, 0), i1 = w(input, 4), i2 = w(input, 8);
+
+  var a = 0, b = 0, c = 0, e = 0;
+  var rbp = 0, r11 = 0, r10 = 0, r13 = 0, r12 = 0, r14 = 0, r15 = 0;
+  var r9 = 0, rdi = 0;
+  c = ctr;
+
+  a = s0;
+  b = s1;
+  a ^= i0;
+  rbp = k0;
+  r11 = k1;
+  a ^= rbp;
+  b ^= i1;
+  r10 = k2;
+  e = s3;
+  e ^= r10;
+  e ^= c;
+  c = (c << 16) & _wkM;
+  c |= 201;
+  c ^= i2;
+  b ^= r11;
+  c ^= s2;
+  a = (a + b) & _wkM;
+  a = (a + rbp) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  r15 = s4;
+  c = (c + r15) & _wkM;
+  c = (c + e) & _wkM;
+  b ^= c;
+  b = _wkRol(b, 8);
+  a = (a + c) & _wkM;
+  e ^= b;
+  e = _wkRol(e, 3);
+  r13 = k3;
+  b = (b + r13) & _wkM;
+  c ^= a;
+  c = _wkRol(c, 24);
+  b = (b + e) & _wkM;
+  a = (a + r11) & _wkM;
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  r14 = s5;
+  c = (c + r14) & _wkM;
+  c = (c + e) & _wkM;
+  b ^= c;
+  b = _wkRol(b, 8);
+  e ^= b;
+  e = _wkRol(e, 3);
+  a = (a + c) & _wkM;
+  r12 = k4;
+  b = (b + r12) & _wkM;
+  b = (b + e) & _wkM;
+  c ^= a;
+  c = _wkRol(c, 24);
+  a = (a + r10) & _wkM;
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  r9 = s6;
+  c = (c + r9) & _wkM;
+  c = (c + e) & _wkM;
+  b ^= c;
+  b = _wkRol(b, 8);
+  a = (a + c) & _wkM;
+  e ^= b;
+  e = _wkRol(e, 3);
+  c ^= a;
+  a = (a + r13) & _wkM;
+  r13 = k5;
+  b = (b + r13) & _wkM;
+  b = (b + e) & _wkM;
+  c = _wkRol(c, 24);
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  rdi = s7;
+  c = (c + rdi) & _wkM;
+  c = (c + e) & _wkM;
+  b ^= c;
+  a = (a + c) & _wkM;
+  c ^= a;
+  a = (a + r12) & _wkM;
+  b = _wkRol(b, 8);
+  e ^= b;
+  e = _wkRol(e, 3);
+  c = _wkRol(c, 24);
+  c = (c + r15) & _wkM;
+  r15 = k6;
+  b = (b + r15) & _wkM;
+  b = (b + e) & _wkM;
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  c = (c + e) & _wkM;
+  b ^= c;
+  a = (a + c) & _wkM;
+  c ^= a;
+  a = (a + r13) & _wkM;
+  b = _wkRol(b, 8);
+  e ^= b;
+  e = _wkRol(e, 3);
+  c = _wkRol(c, 24);
+  c = (c + r14) & _wkM;
+  r14 = k7;
+  b = (b + r14) & _wkM;
+  b = (b + e) & _wkM;
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  c = (c + e) & _wkM;
+  b ^= c;
+  b = _wkRol(b, 8);
+  e ^= b;
+  b = (b + rbp) & _wkM;
+  a = (a + c) & _wkM;
+  c ^= a;
+  a = (a + r15) & _wkM;
+  c = _wkRol(c, 24);
+  c = (c + r9) & _wkM;
+  e = _wkRol(e, 3);
+  b = (b + e) & _wkM;
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  c = (c + e) & _wkM;
+  b ^= c;
+  b = _wkRol(b, 8);
+  e ^= b;
+  b = (b + r11) & _wkM;
+  a = (a + c) & _wkM;
+  c ^= a;
+  a = (a + r14) & _wkM;
+  e = _wkRol(e, 3);
+  b = (b + e) & _wkM;
+  c = _wkRol(c, 24);
+  a = (a + b) & _wkM;
+  e ^= a;
+  e = _wkRol(e, 26);
+  c = (c + rdi) & _wkM;
+  c = (c + e) & _wkM;
+  a = (a + c) & _wkM;
+
+  // Bytes are emitted while the state keeps evolving, so order matters.
+  final out = Uint8List(16);
+  out[0] = a & 0xFF;
+  out[1] = (a >> 8) & 0xFF;
+  out[2] = (a >> 16) & 0xFF;
+  b ^= c;
+  c ^= a;
+  out[3] = (a >> 24) & 0xFF;
+  b = _wkRol(b, 8);
+  e ^= b;
+  e = _wkRol(e, 3);
+  b = (b + r10) & _wkM;
+  b = (b + e) & _wkM;
+  out[4] = b & 0xFF;
+  out[5] = (b >> 8) & 0xFF;
+  out[6] = (b >> 16) & 0xFF;
+  out[7] = (b >> 24) & 0xFF;
+  c = _wkRol(c, 24);
+  out[8] = c & 0xFF;
+  out[9] = (c >> 8) & 0xFF;
+  out[10] = (c >> 16) & 0xFF;
+  out[11] = (c >> 24) & 0xFF;
+  out[12] = e & 0xFF;
+  out[13] = (e >> 8) & 0xFF;
+  out[14] = (e >> 16) & 0xFF;
+  out[15] = (e >> 24) & 0xFF;
+  return out;
+}
+
+Uint8List _wkBe32(int v) => Uint8List.fromList(
+      [(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF],
+    );
+
+Uint8List _wkBe64(int v) => Uint8List.fromList([
+      (v >> 56) & 0xFF,
+      (v >> 48) & 0xFF,
+      (v >> 40) & 0xFF,
+      (v >> 32) & 0xFF,
+      (v >> 24) & 0xFF,
+      (v >> 16) & 0xFF,
+      (v >> 8) & 0xFF,
+      v & 0xFF,
+    ]);
+
+Uint8List _wkRand(int n) {
+  final r = Random.secure();
+  final out = Uint8List(n);
+  for (var i = 0; i < n; i++) {
+    out[i] = r.nextInt(256);
+  }
+  return out;
+}
+
+/// Builds a v2 request body for [plain].
+Uint8List _wkSeal(
+  String plain, {
+  Uint8List? iv,
+  int padLen = 64,
+  int ver = 113,
+  int chan = 2,
+  int? nowMs,
+}) {
+  final ivb = iv ?? _wkRand(12);
+  final hdr = Uint8List.fromList([1, 0, 0xc9, chan, 0]);
+
+  final seed = _wkHmac(
+    _wkHmac(ivb, _wkMaster),
+    _wkCat([
+      utf8.encode('req|'),
+      hdr,
+      ivb,
+      utf8.encode(_wkUa),
+      [1],
+    ]),
+  );
+
+  final body = utf8.encode(plain);
+  final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+  final inBytes = _wkCat([
+    _wkBe64(ts),
+    _wkBe32(ver),
+    _wkSha(const []),
+    _wkBe32(body.length),
+    body,
+    [0, padLen & 0xFF],
+    _wkRand(padLen),
+  ]);
+
+  final gcm = pc.GCMBlockCipher(pc.AESEngine())
+    ..init(
+      true,
+      pc.AEADParameters(
+        pc.KeyParameter(seed),
+        128,
+        ivb,
+        _wkCat([hdr, ivb, utf8.encode(_wkUa)]),
+      ),
+    );
+  final data = gcm.process(inBytes);
+
+  final ai = _wkCat([ivb, Uint8List(4)]);
+  final n = data.length;
+  final blk0 = _wkBlk(ai, 0);
+  final rbx =
+      (blk0[0] | (blk0[1] << 8) | (blk0[2] << 16) | (blk0[3] << 24)) % n;
+  final out = Uint8List(n);
+  final blocks = <int, Uint8List>{};
+  for (var i = 0; i < n; i++) {
+    final bi = (i >> 4) + 1;
+    final ks = (blocks[bi] ??= _wkBlk(ai, bi))[i & 15];
+    out[i] = _wkSbox[ks ^ data[(i + rbx) % n]];
+  }
+
+  return _wkCat([hdr, ivb, out]);
+}
+
+/// Test hook: seals [plain] with a pinned IV / timestamp so the output is
+/// deterministic. Production traffic goes through [_wkSeal] from
+/// [_appApiBytes]; this only exists so the port can be checked against a
+/// known-answer vector (see `test/wenku8_v2_test.dart`).
+@visibleForTesting
+Uint8List debugSealV2(
+  String plain, {
+  required Uint8List iv,
+  required int nowMs,
+  int padLen = 0,
+}) =>
+    _wkSeal(plain, iv: iv, nowMs: nowMs, padLen: padLen);
+
 /// Dart-side wenku8 client.
 ///
 /// Official App relay API for rankings / book meta / catalog / chapter text /
@@ -163,7 +610,6 @@ class Wenku8Client {
   String? password;
   DateTime? _lastLoginAt;
   Timer? _refreshTimer;
-  String? _phpSessionId;
 
   File get _accountFile => File('${App.dataPath}/wenku8_account.json');
 
@@ -327,17 +773,8 @@ class Wenku8Client {
   }
 
   // ---------------------------------------------------------------------------
-  // Official App relay API (MewX APK protocol)
+  // Official App v2 API (binary envelope, see _wkSeal above)
   // ---------------------------------------------------------------------------
-
-  String _buildAppVer() {
-    final bucket = DateTime.now().millisecondsSinceEpoch ~/ 1000 ~/ 60;
-    final msg = '$_apiAppVer|$_apiAppCode|$bucket';
-    final digest = Hmac(sha256, utf8.encode(_apiAppCode))
-        .convert(utf8.encode(msg))
-        .toString();
-    return '$_apiAppVer-$_apiAppCode-${digest.substring(12, 20)}';
-  }
 
   Future<String> _appApi(String plain) async {
     final bytes = await _appApiBytes(plain);
@@ -346,34 +783,20 @@ class Wenku8Client {
 
   /// Raw App API response (covers are JPEG, not text).
   Future<Uint8List> _appApiBytes(String plain) async {
-    final request = base64.encode(utf8.encode(plain));
-    final body =
-        '&appver=${_buildAppVer()}&request=$request&timetoken=${DateTime.now().millisecondsSinceEpoch}';
     try {
       final res = await _dio.post<List<int>>(
-        _relay,
-        data: body,
+        _v2Api,
+        data: _wkSeal(plain),
         options: Options(
           responseType: ResponseType.bytes,
-          contentType: 'application/x-www-form-urlencoded',
+          contentType: 'application/octet-stream',
           headers: {
             'User-Agent': _apiUa,
-            'Accept-Encoding': 'gzip',
-            if (_phpSessionId != null && _phpSessionId!.isNotEmpty)
-              'Cookie': 'PHPSESSID=$_phpSessionId',
+            'X-WK8-Proto': '2',
           },
           validateStatus: (s) => s != null && s < 500,
         ),
       );
-      final setCookie = res.headers['set-cookie'];
-      if (setCookie != null) {
-        for (final c in setCookie) {
-          final m = RegExp(r'PHPSESSID=([^;]+)').firstMatch(c);
-          if (m != null && m.group(1)!.isNotEmpty) {
-            _phpSessionId = m.group(1);
-          }
-        }
-      }
       if ((res.statusCode ?? 0) != 200) {
         final err = utf8.decode(res.data ?? const [], allowMalformed: true);
         throw Exception('wenku8 API HTTP ${res.statusCode}: $err');
@@ -384,13 +807,37 @@ class Wenku8Client {
     }
   }
 
-  /// Cover JPEG via official App relay (`action=book&do=cover`).
+  /// Cover JPEG.
+  ///
+  /// The v2 API dropped `action=book&do=cover` (it answers 200 with an empty
+  /// body), so covers are pulled straight from the image CDN. The layout is
+  /// `image/<aid ~/ 1000>/<aid>/<aid>s.jpg`; `<aid>.jpg` (no suffix) 404s.
   Future<Uint8List> fetchCoverBytes(String aid) async {
-    final bytes = await _appApiBytes('action=book&do=cover&aid=$aid&t=0');
-    if (bytes.length < 8 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
-      throw Exception('wenku8 cover is not JPEG (aid=$aid, len=${bytes.length})');
+    final id = int.tryParse(aid);
+    if (id == null || id <= 0) {
+      throw Exception('wenku8 cover: bad aid ($aid)');
     }
-    return bytes;
+    final url = 'https://img.wenku8.com/image/${id ~/ 1000}/$id/${id}s.jpg';
+    try {
+      final res = await _dio.get<List<int>>(
+        url,
+        options: Options(
+          responseType: ResponseType.bytes,
+          headers: {'User-Agent': _htmlUa},
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      );
+      final bytes = Uint8List.fromList(res.data ?? const []);
+      if (bytes.length < 8 || bytes[0] != 0xFF || bytes[1] != 0xD8) {
+        throw Exception(
+          'wenku8 cover is not JPEG (aid=$aid, HTTP ${res.statusCode}, '
+          'len=${bytes.length})',
+        );
+      }
+      return bytes;
+    } on DioException catch (e) {
+      throw Exception('wenku8 cover failed: $e');
+    }
   }
 
   String _xmlAttr(String tag, String name) {

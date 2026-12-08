@@ -1,7 +1,15 @@
 {
-  "version": "1.4.5",
-  "desc": "Novvera 一款开源的双端轻小说阅读器\n1.4.5版本\n\n1. 修复了Android层级导出EPUB/PDF的SAF路径问题\n2. 修复了ZIP导出改为弹出保存对话框\n\n历史版本:",
+  "version": "1.5.1",
+  "desc": "Novvera 一款开源的双端轻小说阅读器\n1.5.1版本\n\n1. 文库8 源切换为 MewX 新版 v2 API 接口\n2. 使用新的 AES-256-GCM 加密算法重写信封协议\n3. 修复封面获取（改走图片 CDN）\n\n历史版本:",
   "history": [
+    {
+      "version": "1.5.0",
+      "desc": "优化启动速度"
+    },
+    {
+      "version": "1.4.5",
+      "desc": "修复了Android层级导出EPUB/PDF的SAF路径问题，修复了ZIP导出改为弹出保存对话框"
+    },
     {
       "version": "1.4.1",
       "desc": "修复了EPUB/PDF导出问题，新增ZIP导出，补全翻译"
