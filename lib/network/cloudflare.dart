@@ -80,6 +80,13 @@ bool _pinsDesktopChromeUa(String url) {
 class CloudflareInterceptor extends Interceptor {
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
+    // Explicit opt-out: requests that pin their own UA (e.g. the wenku8
+    // bot-UA homepage fetch) must not be re-pinned to webUA by a stale
+    // cf_clearance in the cookie jar.
+    if (options.headers.remove('x-novvera-keep-ua') != null) {
+      handler.next(options);
+      return;
+    }
     if (options.headers['cookie'].toString().contains('cf_clearance')) {
       final url = options.uri.toString();
       if (_pinsDesktopChromeUa(url)) {

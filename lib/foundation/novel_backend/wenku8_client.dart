@@ -22,6 +22,12 @@ const _apiUa =
     'Dalvik/2.1.0 (Linux; U; Android 13; Pixel 6 Build/TQ3A.230805.001)';
 /// Website HTML (home / login / register) — desktop Chrome 124, same as CF Verify.
 const _htmlUa = webUA;
+/// Crawler UA: wenku8 renders dynamic pages to bot UAs without a website
+/// session (verified 2026-12-13: index.php / toplist.php / tags.php return
+/// the full page, HTTP 200, through the Cloudflare edge as well). Used by
+/// home() for the login-free homepage fetch.
+const _botUa =
+    'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)';
 const _loginRefreshInterval = Duration(hours: 1);
 const _searchPageSize = 10;
 
@@ -954,11 +960,18 @@ class Wenku8Client {
   /// Homepage recommendation blocks — still website HTML (discover unchanged).
   /// Homepage blocks — scrape book IDs only; name/author/cover from App API.
   Future<Map<String, dynamic>> home() async {
-    await ensureAccount();
+    // Login-free homepage: wenku8 serves index.php to crawler UAs without a
+    // website session (both at the Cloudflare edge and at origin), so the
+    // ensureAccount() register/login loop is no longer needed here.
+    // - `x-novvera-keep-ua` stops CloudflareInterceptor from re-pinning webUA
+    //   when a stale cf_clearance sits in the cookie jar.
+    // - skipHumanCheck avoids the blunt "验证" false positive from the inline
+    //   guest login box on the homepage HTML.
     final res = await _http.getHtml(
       '$_base/index.php',
       preferGbk: true,
-      headers: {'User-Agent': _htmlUa},
+      skipHumanCheck: true,
+      headers: {'User-Agent': _botUa, 'x-novvera-keep-ua': '1'},
     );
     final doc = parseHtml(res.html);
     final sectionAids = <({String title, List<String> aids})>[];

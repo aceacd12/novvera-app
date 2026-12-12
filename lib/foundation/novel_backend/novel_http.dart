@@ -255,6 +255,7 @@ class NovelHttp {
     String url, {
     bool preferGbk = false,
     Map<String, String>? headers,
+    bool skipHumanCheck = false,
   }) async {
     return _guardDio(() async {
       final res = await _dio.get<List<int>>(
@@ -275,7 +276,12 @@ class NovelHttp {
       final bytes = Uint8List.fromList(res.data ?? const []);
       final html = decodeHtmlBytes(bytes, preferGbk: preferGbk);
       final finalUrl = res.realUri.toString();
-      throwIfSliderOrHumanCheck(finalUrl.isNotEmpty ? finalUrl : url, html);
+      // [skipHumanCheck] for pages that legitimately embed a login box:
+      // the wenku8 homepage contains "验证码" in its inline guest login form,
+      // which the blunt looksLikeSliderOrHumanCheck would false-positive on.
+      if (!skipHumanCheck) {
+        throwIfSliderOrHumanCheck(finalUrl.isNotEmpty ? finalUrl : url, html);
+      }
       return (status: res.statusCode ?? 0, html: html, url: finalUrl);
     });
   }
