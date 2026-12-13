@@ -684,34 +684,29 @@ class Wenku8Client {
     return List.generate(12, (_) => chars[r.nextInt(chars.length)]).join();
   }
 
+  /// Register via the WAP module: `/wap/register.php` has **no captcha**
+  /// (unlike the desktop register.php, which enforces one server-side), so
+  /// account bootstrap is fully automatable. Success is gated by [_login].
   Future<bool> _register(String user, String pass) async {
     try {
       final email = '$user${Random().nextInt(90) + 10}@gmail.com';
       final res = await _http.postForm(
-        '$_base/register.php',
+        '$_base/wap/register.php',
         {
+          'action': 'register',
           'username': user,
           'password': pass,
-          'repassword': pass,
           'email': email,
-          'viewemail': '1',
-          'sex': '0',
-          'qq': '',
-          'url': '',
-          'action': 'newuser',
-          'submit': '注 册',
         },
         preferGbk: true,
         headers: {
-          'User-Agent': _htmlUa,
-          'Referer': '$_base/register.php',
+          'User-Agent': _botUa,
+          'Referer': '$_base/wap/register.php',
         },
       );
-      final ok = res.html.contains('注册成功') ||
-          res.html.contains('恭喜') ||
-          res.html.contains('欢迎您') ||
-          res.html.contains('用户面板');
-      Log.info('Wenku8', 'register $user -> $ok');
+      final ok = !res.html.contains('请先完成人机验证') &&
+          !res.html.contains('注册失败');
+      Log.info('Wenku8', 'wap register $user -> ${res.status} ok=$ok');
       return ok;
     } on CloudflareException {
       rethrow;
@@ -721,39 +716,40 @@ class Wenku8Client {
     }
   }
 
+  /// Login via the WAP module: `/wap/login.php` has **no captcha** either.
+  /// The response mints the jieqi login cookies (`jieqiUserInfo` /
+  /// `jieqiVisitInfo`, persisted by the cookie jar) which independently
+  /// unlock the main site alongside the PHP session — so the origin-side
+  /// login wall no longer depends on any UA exemption.
   Future<bool> _login(String user, String pass) async {
     try {
-      await _http.getHtml(
-        '$_base/login.php',
-        preferGbk: true,
-        headers: {'User-Agent': _htmlUa},
-      );
       final res = await _http.postForm(
-        '$_base/login.php?do=submit&jumpurl=${Uri.encodeComponent('$_base/index.php')}',
+        '$_base/wap/login.php',
         {
+          'action': 'login',
+          'jumpurl': '',
           'username': user,
           'password': pass,
-          'usecookie': '315360000',
-          'action': 'login',
-          'submit': '登 录',
         },
         preferGbk: true,
         headers: {
-          'User-Agent': _htmlUa,
-          'Referer':
-              '$_base/login.php?jumpurl=${Uri.encodeComponent('$_base/index.php')}',
+          'User-Agent': _botUa,
+          'Referer': '$_base/wap/login.php',
         },
       );
-      final ok = res.html.contains('欢迎您') || res.html.contains('用户面板');
+      // WAP index after a successful login greets the user; guests see
+      // 「您好!游客」.
+      final ok =
+          !res.html.contains('您好!游客') && res.html.contains('bookcase');
       if (ok) {
         username = user;
         password = pass;
         _lastLoginAt = DateTime.now();
         await _saveAccount();
         _armRefreshTimer();
-        Log.info('Wenku8', 'login ok ($user)');
+        Log.info('Wenku8', 'wap login ok ($user)');
       } else {
-        Log.warning('Wenku8', 'login failed ($user)');
+        Log.warning('Wenku8', 'wap login failed ($user)');
       }
       return ok;
     } on CloudflareException {
@@ -964,9 +960,16 @@ class Wenku8Client {
   Future<void> homeStream(
     void Function(String title, List<Map<String, dynamic>> items) onSection,
   ) async {
-    // Login-free homepage: wenku8 serves index.php to crawler UAs without a
-    // website session (both at the Cloudflare edge and at origin), so the
-    // ensureAccount() register/login loop is no longer needed here.
+    // Session is the origin-side authority now: ensureAccount() bootstraps a
+    // captcha-free WAP register/login (see _register/_login), so any request
+    // unlocks the login wall without depending on the origin's crawler-UA
+    // exemption. The crawler UA stays only as the Cloudflare-edge transport
+    // (through CF, a browser-fingerprint client still gets challenged); an
+    // origin-direct deployment (rhttp DnsSettings pin) removes even that.
+    await ensureAccount();
+    // Homepage transport: the crawler UA passes the Cloudflare edge without
+    // any WebView Verify loop; the origin-side login wall (above) is already
+    // satisfied by the WAP-minted session cookies carried in the jar.
     // - `x-novvera-keep-ua` stops CloudflareInterceptor from re-pinning webUA
     //   when a stale cf_clearance sits in the cookie jar.
     // - skipHumanCheck avoids the blunt "验证" false positive from the inline

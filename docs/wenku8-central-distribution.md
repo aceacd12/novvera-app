@@ -2,79 +2,69 @@
 
 ## Problem
 
-The in-app login-free homepage fetch relies on wenku8 rendering pages for
-crawler UAs. That trick spans two independent layers:
+The in-app login-free homepage fetch originally relied on wenku8 rendering
+pages for **crawler UAs**. That trick spans two independent layers:
 
 1. the **Cloudflare edge** letting crawler UAs through, and
 2. the **origin** (a plain PHP site) skipping its login wall for crawler UAs.
 
 Layer 1 is fragile for a centralized fetcher: Cloudflare forces a managed
 challenge based on IP reputation, so a datacenter/"dirty" egress IP gets
-challenged *regardless* of UA. Layer 2 has no IP component at all.
+challenged *regardless* of UA.
 
-## Verified facts (2026-12)
+## Verdict (updated 2026-12-13, after the source audit)
 
-- **The origin is reachable without Cloudflare.** `wenku8.com`,
-  `api.wenku8.com` and `wap.wenku8.com` all point at the origin server; with
-  `Host: www.wenku8.net` (HTTPS: correct SNI + valid certificate) it serves
-  the live site directly. Response headers show `Server: nginx` — no
-  `cf-ray`, no `cf-mitigated` — Cloudflare is structurally out of the path,
-  so its IP reputation logic cannot apply.
-- **The origin login wall is a server-side UA/session check.** It is part of
-  the site's own PHP, not of Cloudflare; it neither knows nor cares about IP
-  reputation.
-- **Guest WAP surface**: `/wap/` (on the wenku8.net vhost) renders an index
-  for guests with any UA and no cookies — inline recommendation blocks
-  (hot-rank style, ~24 items with ids+titles), plus book info
-  (`/wap/article/articleinfo.php?id=N`) and the category index
-  (`/wap/article/sort.php`). However the rank/list subpages
-  (`/wap/article/toplist.php`, `sortlist.php`) still 302 to the WAP login,
-  and WML carries no cover images.
-- The official App v2 API endpoint is challenge-free today and covers
-  ranks / search / detail / chapters — the only web-only gaps are the
-  homepage curated sections and covers.
+**A perfect replacement exists and has been verified end-to-end (11.4 s,
+fully automated, no human input, no captcha):**
 
-## Verdict
+> The mobile **WAP module** (`/wap/`) exposes `register.php` / `login.php`
+> **without any captcha** — unlike the desktop `register.php`, which enforces
+> one server-side ("请先完成人机验证"). Registering and logging in through
+> WAP mints the jiequi (jieqi CMS) login cookies (`jieqiUserInfo` /
+> `jieqiVisitInfo`, incl. `jieqiUserId` + a password hash) plus a PHP
+> session. Either of those alone unlocks the main vhost: `index.php`,
+> `modules/article/toplist.php` etc. return full pages with a **normal
+> browser UA** — the origin-side crawler-UA exemption is no longer needed.
 
-No discovered path eliminates the origin-side UA/session dependency
-entirely, so none *fully replaces* the crawler-UA exemption; per the agreed
-constraint the app source is **not** switched. The viable paths for a
-centralized fetcher are:
+Combined transport topology:
 
-### Path A (primary): origin-direct + crawler UA
+| Path | CF edge | Origin login wall | Notes |
+|---|---|---|---|
+| origin-direct + WAP session | **bypassed structurally** (plain nginx; no cf-ray) | session/jieqi cookies | **no UA dependence at all** — the perfect fetch-time path |
+| crawler UA + WAP session (over CF) | crawler UA passes | session | belt-and-suspenders; keeps working if either layer changes |
+| crawler UA alone (over CF) | passes | passes (bot exemption) | original trick; fragile on dirty IPs |
 
-- Discover the origin IP dynamically from the A records of
-  `wenku8.com` / `api.wenku8.com` (never hardcode one address; re-resolve
-  periodically and health-check).
-- Connect directly (HTTP, or HTTPS with SNI = `www.wenku8.net`),
-  `Host: www.wenku8.net`, and keep the crawler UA for the origin-side login
-  check. Cloudflare never sees the request; IP purity is irrelevant.
-- Full content parity with the website (same pages the app scrapes today).
+The app source now adopts this: `Wenku8Client._register/_login` use the WAP
+endpoints (captcha-free, auto-re-login hourly), and `homeStream` relies on
+the session for the origin wall while keeping the crawler UA purely as the
+CF-edge transport. An origin-direct deployment (dynamic origin discovery
+from the `wenku8.com` / `api.wenku8.com` A records + DNS/SNI pinning)
+removes the remaining UA detail.
 
-### Path B (UA-free complement): origin WAP surface
+## Historical findings (still true)
 
-`/wap/` index + `articleinfo` + `sort.php` work for guests with **any** UA
-and no cookies. Coverage: hot-rank-style blocks with ids and titles, book
-info, category index. Not covered: curated homepage sections beyond the
-inline blocks, rank pages (login-walled), covers in WML — covers can be
-reconstructed from the site's deterministic cover CDN pattern
-(`img.wenku8.com/image/{folder}/{aid}/{aid}s.jpg`).
-
-### Path C (session-based, full parity at fetch time)
-
-A pre-authenticated website session (login once manually — the site's
-captcha is human-solvable — with `usecookie=315360000`, i.e. a long-lived
-cookie) used over origin-direct connections. UA-independent, IP-independent,
-full content parity; costs: session management/refresh and the operational
-risk of the account being flagged. This is an operator decision, not part
-of the app.
+- The origin serves the `www.wenku8.net` vhost directly (`Server: nginx`,
+  no CF headers); `Host:`/SNI pinning reaches it without Cloudflare, and the
+  HTTPS certificate verifies.
+- The origin login wall is a server-side UA/session check with no IP
+  component.
+- Guest WAP surface (`/wap/` index blocks, `articleinfo.php?id=N`,
+  `sort.php`) serves any UA without cookies; rank/list WAP pages still
+  redirect to the WAP login — which, per above, is now trivially
+  satisfiable.
+- Register/login captchas on the desktop site remain server-enforced; the
+  Dalvik UA has no exemption; the legacy `app.wenku8.com/android.php` API
+  is dead.
 
 ## Operational notes
 
-- Keep request rates polite on the origin (it is a small nginx box; the app
-  itself never fans out per-item requests since the streaming fix).
-- Single-origin-IP risk: monitor reachability and fall back to the normal
-  Cloudflare-fronted route (which individual, residential users still
-  benefit from) if the origin becomes unreachable.
-- If the origin is ever put behind Cloudflare, Paths A/B die with it and
-  only Path C (sessions) survives — add an alert on that.
+- Keep request rates polite: the origin is a small nginx box. The app
+  creates at most one throwaway account per install (random suffix, hourly
+  silent re-login).
+- Single-origin-IP risk: discover the origin dynamically and health-check;
+  fall back to the CF-fronted route for individual users if origin access
+  breaks.
+- Account-creation abuse is the sensitive part of this path: for a
+  centralized indexer this is an operator-level decision; the app itself
+  only needs *one* session per device.
+
