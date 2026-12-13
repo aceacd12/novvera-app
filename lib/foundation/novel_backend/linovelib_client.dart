@@ -415,7 +415,8 @@ class LinovelibClient {
       final url =
           '$_base/authorarticle/${Uri.encodeComponent(keyword)}.html';
       final res = await _getHtml(url);
-      final items = _extractItemsFromRoot(parseHtml(res.html));
+      final items = _extractItemsFromRoot(
+          parseHtml(res.html).documentElement ?? parseHtml(res.html).body!);
       return {
         'type': type,
         'keyword': keyword,
@@ -514,7 +515,7 @@ class LinovelibClient {
       // No list markup on a detail landing — one detail fetch builds the item.
       items.addAll(await _enrichAids([single!]));
     } else {
-      items.addAll(_extractItemsFromRoot(doc));
+      items.addAll(_extractItemsFromRoot(doc.documentElement ?? doc.body!));
       if (items.isEmpty && single != null) {
         Log.info(
           'Linovelib',
