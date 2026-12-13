@@ -276,7 +276,7 @@ class _SingleExplorePageState extends AutomaticGlobalState<_SingleExplorePage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    if (data.loadMultiPart != null) {
+    if (data.loadMultiPart != null || data.loadMultiPartStream != null) {
       return _MultiPartExplorePage(
         key: const PageStorageKey("book_list"),
         data: data,
@@ -481,6 +481,11 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
 
   bool loading = true;
 
+  /// Guards against double-kicking off the loader when [build] runs again
+  /// while the first load is still in flight (upstream re-entered [load] on
+  /// every rebuild, causing duplicate fetches).
+  bool _loadStarted = false;
+
   String? message;
 
   Map<String, dynamic> get state => {
@@ -505,6 +510,7 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
       loading = true;
       message = null;
       parts = null;
+      _loadStarted = false;
     });
     storeState();
   }
@@ -523,6 +529,38 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
   }
 
   void load() async {
+    if (_loadStarted) return;
+    _loadStarted = true;
+    final streamLoader = data.loadMultiPartStream;
+    if (streamLoader != null) {
+      // Streaming mode: sections appear as soon as each one is ready.
+      try {
+        await streamLoader((part) {
+          if (!mounted) return;
+          setState(() {
+            loading = false;
+            (parts ??= <ExplorePagePart>[]).add(part);
+          });
+        });
+        if (mounted) {
+          setState(() {
+            loading = false;
+          });
+          storeState();
+        }
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          loading = false;
+          // Keep partial content on screen; only empty results show the error.
+          if (parts == null || parts!.isEmpty) {
+            message = e.toString();
+          }
+        });
+        storeState();
+      }
+      return;
+    }
     var res = await data.loadMultiPart!();
     loading = false;
     if (mounted) {
@@ -539,18 +577,30 @@ class _MultiPartExplorePageState extends State<_MultiPartExplorePage> {
 
   @override
   Widget build(BuildContext context) {
-    if (loading) {
+    if (loading && (parts == null || parts!.isEmpty)) {
       load();
       return const Center(
         child: CircularProgressIndicator(),
       );
-    } else if (message != null) {
+    } else if (message != null && (parts == null || parts!.isEmpty)) {
       return NetworkError(
         message: message!,
         retry: () {
           setState(() {
             loading = true;
             message = null;
+            _loadStarted = false;
+          });
+        },
+        withAppbar: false,
+      );
+    } else if (parts == null || parts!.isEmpty) {
+      return NetworkError(
+        message: "Empty Page".tl,
+        retry: () {
+          setState(() {
+            loading = true;
+            _loadStarted = false;
           });
         },
         withAppbar: false,

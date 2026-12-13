@@ -290,12 +290,12 @@ class LinovelibClient {
         (_rankPaths[type] ?? _rankPaths['monthvisit']!).replaceAll('{page}', '$page');
     final res = await _getHtml('$_base$path');
     final doc = parseHtml(res.html);
-    final aids = _extractAidsFromRoot(doc.documentElement ?? doc.body!);
-    final items = await _enrichAids(aids);
+    // Rank rows carry name + author + cover — no per-item detail fetches.
+    final items = _extractItemsFromRoot(doc.documentElement ?? doc.body!);
     final pagerMax = parseHtmlMaxPage(doc);
     final maxPage = inferMaxPage(
       page,
-      aids.length,
+      items.length,
       fullPageSize: 20,
       parsed: pagerMax,
     );
@@ -309,16 +309,16 @@ class LinovelibClient {
     };
   }
 
-  /// Homepage recommendation blocks — scrape IDs only, enrich via detail pages.
-  /// Same contract as search: list HTML → aids → [bookDetail] for name/cover.
-  Future<Map<String, dynamic>> home() async {
+  /// Homepage recommendation blocks — rendered straight from the section
+  /// markup: the homepage HTML already carries per-item covers and titles,
+  /// so this is one request total. Sections stream out as they are parsed.
+  Future<void> homeStream(
+    void Function(String title, List<Map<String, dynamic>> items) onSection,
+  ) async {
     await ensureSession();
     final res = await _getHtml('$_base/');
     final doc = parseHtml(res.html);
-    final sectionAids = <({String title, List<String> aids})>[];
     final seenTitles = <String>{};
-    final allAids = <String>[];
-    final allSeen = <String>{};
 
     for (final titleEl in doc.querySelectorAll('.top-title, .top-title-two')) {
       var title = cleanText(titleEl.text).replaceAll('更多', '').trim();
@@ -330,53 +330,79 @@ class LinovelibClient {
         section = section.parent;
       }
       if (section == null) continue;
-      final aids = _extractAidsFromRoot(section);
-      if (aids.length < 3) continue;
-      sectionAids.add((title: title, aids: aids));
-      for (final id in aids) {
-        if (allSeen.add(id)) allAids.add(id);
-      }
-    }
-
-    final enriched = await _enrichAids(allAids);
-    final byId = {for (final b in enriched) '${b['aid']}': b};
-    final sections = <Map<String, dynamic>>[];
-    for (final s in sectionAids) {
-      final items = <Map<String, dynamic>>[
-        for (final id in s.aids)
-          if (byId[id] != null) Map<String, dynamic>.from(byId[id]!),
-      ];
+      final items = _extractItemsFromRoot(section);
       if (items.length < 3) continue;
-      sections.add({'title': s.title, 'items': items});
+      onSection(title, items);
     }
+  }
+
+  Future<Map<String, dynamic>> home() async {
+    final sections = <Map<String, dynamic>>[];
+    await homeStream(
+        (title, items) => sections.add({'title': title, 'items': items}));
     return {'sections': sections};
   }
 
-  /// Ordered unique novel IDs under [root] (list / section / rank page).
-  List<String> _extractAidsFromRoot(Element root) {
-    final aids = <String>[];
+  /// Extract list items (aid / name / author / cover) straight from list,
+  /// rank and homepage-section markup. Every list surface on this site
+  /// renders covers (`/files/article/image/...`) and titles, so lists need
+  /// no per-item detail fetches anymore.
+  List<Map<String, dynamic>> _extractItemsFromRoot(Element root) {
+    final items = <Map<String, dynamic>>[];
     final seen = <String>{};
 
-    void add(String aid) {
-      if (aid.isEmpty || !seen.add(aid)) return;
-      aids.add(aid);
-    }
-
-    // Rank page titles.
-    for (final a in root.querySelectorAll('.rank_d_b_name a')) {
-      add(_extractAid(a.attributes['href'] ?? ''));
-    }
-    if (aids.isNotEmpty) return aids;
-
     for (final a in root.querySelectorAll('a[href*="/novel/"]')) {
-      final name = cleanText(a.attributes['title'] ?? a.text);
-      if (name == '书籍详情' || name == '加入书架' || name == '立即阅读') {
+      final aid = _extractAid(a.attributes['href'] ?? '');
+      if (aid.isEmpty || !seen.add(aid)) continue;
+      var label = cleanText(a.attributes['title'] ?? a.text);
+      if (label == '书籍详情' || label == '加入书架' || label == '立即阅读') {
         continue;
       }
-      // Only /novel/{aid}.html — chapter URLs don't match _aidRe.
-      add(_extractAid(a.attributes['href'] ?? ''));
+      // The name link rarely carries text on cover-style rows (homepage /
+      // search rows); climb to the row scope that owns the cover img.
+      Element? scope = a;
+      for (var i = 0; i < 5 && scope != null; i++) {
+        if (scope.querySelector('img') != null) break;
+        scope = scope.parent;
+      }
+      if (label.isEmpty) {
+        final img = scope?.querySelector('img');
+        label = cleanText(img?.attributes['alt'] ?? '');
+        if (label.isEmpty) continue;
+      }
+      items.add({
+        'aid': aid,
+        'name': label,
+        'author': _authorFromScope(scope),
+        'cover': _coverFromScope(scope) ?? linovelibCoverUrl(aid),
+        'update_time': '',
+      });
     }
-    return aids;
+    return items;
+  }
+
+  String _authorFromScope(Element? scope) {
+    if (scope == null) return '';
+    for (final sel in ['.rank_d_b_cate a', '.book-author', '.author']) {
+      final el = scope.querySelector(sel);
+      final t = cleanText(el?.text);
+      if (t.isNotEmpty) return t;
+    }
+    return '';
+  }
+
+  String? _coverFromScope(Element? scope) {
+    if (scope == null) return null;
+    for (final img in scope.querySelectorAll('img')) {
+      final raw = img.attributes['data-original'] ??
+          img.attributes['data-src'] ??
+          img.attributes['src'] ??
+          '';
+      if (raw.contains('/files/article/image/')) {
+        return preferHttps(absUrl(_base, raw));
+      }
+    }
+    return null;
   }
 
   Future<Map<String, dynamic>> search(
@@ -389,8 +415,7 @@ class LinovelibClient {
       final url =
           '$_base/authorarticle/${Uri.encodeComponent(keyword)}.html';
       final res = await _getHtml(url);
-      final aids = _extractSearchAids(parseHtml(res.html));
-      final items = await _enrichAids(aids);
+      final items = _extractItemsFromRoot(parseHtml(res.html));
       return {
         'type': type,
         'keyword': keyword,
@@ -476,32 +501,32 @@ class LinovelibClient {
     // Unique hit: site 302s to `/novel/{aid}.html`. That detail page also lists
     // related books — scraping every /novel/*.html would inflate results.
     // Prefer the landed book when URL/meta say we are on a detail page.
-    List<String> aids;
     final single = _extractAidFromDetailLanding(finalUrl, doc);
     final onDetail = single != null &&
         _aidRe.hasMatch(finalUrl) &&
         doc.querySelectorAll('.search-result-list, .se-result-book').isEmpty;
+    final items = <Map<String, dynamic>>[];
     if (onDetail) {
       Log.info(
         'Linovelib',
         'search single-hit redirect → novel/$single.html (ignore related links)',
       );
-      aids = [single];
+      // No list markup on a detail landing — one detail fetch builds the item.
+      items.addAll(await _enrichAids([single!]));
     } else {
-      aids = _extractSearchAids(doc);
-      if (aids.isEmpty && single != null) {
+      items.addAll(_extractItemsFromRoot(doc));
+      if (items.isEmpty && single != null) {
         Log.info(
           'Linovelib',
           'search single-hit redirect → novel/$single.html',
         );
-        aids = [single];
+        items.addAll(await _enrichAids([single]));
       }
     }
-    final items = await _enrichAids(aids);
     final pagerMax = parseHtmlMaxPage(doc);
     final maxPage = inferMaxPage(
       page,
-      aids.length,
+      items.length,
       fullPageSize: 20,
       parsed: pagerMax,
     );
@@ -699,52 +724,10 @@ class LinovelibClient {
     }
   }
 
-  /// Search / list HTML → ordered unique book IDs only (ignore list name/cover).
-  ///
-  /// Matches site markup verified via Playwright: prefer `.search-result-list`
-  /// rows, then any `/novel/{aid}.html` link (cover-only links included).
-  List<String> _extractSearchAids(Document doc) {
-    final aids = <String>[];
-    final seen = <String>{};
-
-    void add(String aid) {
-      if (aid.isEmpty || !seen.add(aid)) return;
-      aids.add(aid);
-    }
-
-    void addFrom(Element root) {
-      for (final a in root.querySelectorAll('a[href*="/novel/"]')) {
-        final label = cleanText(a.attributes['title'] ?? a.text);
-        if (label == '书籍详情' || label == '加入书架' || label == '立即阅读') {
-          continue;
-        }
-        add(_extractAid(a.attributes['href'] ?? ''));
-      }
-    }
-
-    final rows = doc.querySelectorAll('.search-result-list');
-    if (rows.isNotEmpty) {
-      for (final row in rows) {
-        // One ID per result row (first novel link — often the cover <a>).
-        String? rowAid;
-        for (final a in row.querySelectorAll('a[href*="/novel/"]')) {
-          final aid = _extractAid(a.attributes['href'] ?? '');
-          if (aid.isEmpty) continue;
-          rowAid = aid;
-          break;
-        }
-        if (rowAid != null) add(rowAid);
-      }
-      if (aids.isNotEmpty) return aids;
-    }
-
-    addFrom(doc.documentElement ?? doc.body!);
-    return aids;
-  }
-
   /// Fill name/author/cover/intro from `/novel/{aid}.html` only ([bookDetail]).
-  /// Hollow / error detail pages are dropped (e.g. empty shells in search hits).
-  static const _enrichConcurrency = 2;
+  /// Kept for the search single-hit landing (no list markup available there);
+  /// hollow / error detail pages are dropped (e.g. empty shells in search hits).
+  static const _enrichConcurrency = 8;
 
   Future<List<Map<String, dynamic>>> _enrichAids(List<String> aids) async {
     if (aids.isEmpty) return [];

@@ -155,16 +155,26 @@ class HuanmengClient {
     return false;
   }
 
-  /// Ordered unique book IDs from a document or section subtree.
-  List<String> _extractAids(Element root) {
-    final aids = <String>[];
+  /// Extract list items (aid / title / cover) straight from list markup.
+  /// Rows are mostly text-only: titles come from the book links and covers
+  /// resolve lazily through the `novvera://huanmeng/cover` scheme later.
+  List<Map<String, dynamic>> _extractItemsFromRoot(Element root) {
+    final items = <Map<String, dynamic>>[];
     final seen = <String>{};
 
     void consider(Element a) {
       if (_inSwiperClone(a)) return;
       final aid = _extractAid(a.attributes['href'] ?? '');
       if (aid.isEmpty || !seen.add(aid)) return;
-      aids.add(aid);
+      final name = cleanText(a.attributes['title'] ?? a.text);
+      if (name.isEmpty) return;
+      items.add({
+        'aid': aid,
+        'name': name,
+        'author': '',
+        'cover': '',
+        'update_time': '',
+      });
     }
 
     final titled = root.querySelectorAll('a.bigpic-book-name');
@@ -172,12 +182,12 @@ class HuanmengClient {
       for (final a in titled) {
         consider(a);
       }
-      return aids;
+      return items;
     }
     for (final a in root.querySelectorAll('a[href*="/book/info/"]')) {
       consider(a);
     }
-    return aids;
+    return items;
   }
 
   Element? _sectionBox(Element h2) {
@@ -215,39 +225,9 @@ class HuanmengClient {
     return '$_base$path/page/$page';
   }
 
-  /// Fill name/author/cover from bookapi detail (cached).
-  /// All aids are fetched concurrently (no concurrency cap).
-  Future<List<Map<String, dynamic>>> _enrichAids(List<String> aids) async {
-    if (aids.isEmpty) return [];
-    return Future.wait(aids.map((aid) async {
-      try {
-        final info = await bookDetail(aid);
-        return {
-          'aid': aid,
-          'name': '${info['name'] ?? ''}',
-          'author': '${info['author'] ?? ''}',
-          'author_raw': '${info['author'] ?? ''}',
-          'cover': '${info['cover'] ?? ''}'.isNotEmpty
-              ? '${info['cover']}'
-              : huanmengCoverUrl(aid),
-          'status': '${info['status'] ?? ''}',
-          'intro': '${info['intro'] ?? ''}',
-          'update_time': '${info['update_time'] ?? ''}',
-        };
-      } catch (e) {
-        Log.warning('Huanmeng', 'enrich aid=$aid: $e');
-        return {
-          'aid': aid,
-          'name': '小说_$aid',
-          'author': '',
-          'author_raw': '',
-          'cover': huanmengCoverUrl(aid),
-        };
-      }
-    }));
-  }
-
-  /// Category / board pages — scrape IDs, enrich via API.
+  /// Category / board pages — render straight from the list markup
+  /// (text-only rows: titles from link text; covers lazy-resolve later via
+  /// the `novvera://huanmeng/cover` scheme in the image downloader).
   Future<Map<String, dynamic>> rank(String type, int page) async {
     await ensureSession();
     final path = _rankPaths[type] ?? _rankPaths['top']!;
@@ -256,15 +236,14 @@ class HuanmengClient {
       headers: _htmlHeaders,
     );
     final doc = parseHtml(res.html);
-    final aids = _extractAids(doc.documentElement ?? doc.body!);
-    final items = await _enrichAids(aids);
+    final items = _extractItemsFromRoot(doc.documentElement ?? doc.body!);
     final pagerMax = parseHtmlMaxPage(doc);
     final isTop = path.contains('/custom/top');
     final maxPage = isTop
         ? 1
         : inferMaxPage(
             page,
-            aids.length,
+            items.length,
             fullPageSize: 30,
             parsed: pagerMax,
           );
@@ -278,8 +257,13 @@ class HuanmengClient {
     };
   }
 
-  /// Homepage blocks — scrape IDs per section, enrich via API.
-  Future<Map<String, dynamic>> home() async {
+  /// Homepage blocks — rendered straight from the section markup: titles come
+  /// from the book links and covers lazy-resolve via the
+  /// `novvera://huanmeng/cover` scheme, so this is one request total.
+  /// Sections stream out as they are parsed.
+  Future<void> homeStream(
+    void Function(String title, List<Map<String, dynamic>> items) onSection,
+  ) async {
     await ensureSession();
     final res = await _http.getHtml('$_base/', headers: _htmlHeaders);
     final doc = parseHtml(res.html);
@@ -292,40 +276,23 @@ class HuanmengClient {
       (box ?? h2).remove();
     }
 
-    final sectionAids = <({String title, List<String> aids})>[];
     final seenTitles = <String>{};
-    final allAids = <String>[];
-    final allSeen = <String>{};
-
     for (final h2 in doc.querySelectorAll('h2')) {
       final title = cleanText(h2.text).replaceAll('更多', '').trim();
       if (title.isEmpty || title.length > 24) continue;
       if (!seenTitles.add(title)) continue;
       final box = _sectionBox(h2);
       if (box == null) continue;
-      final aids = _extractAids(box);
-      if (aids.length < 3) continue;
-      sectionAids.add((title: title, aids: aids));
-      for (final id in aids) {
-        if (allSeen.add(id)) allAids.add(id);
-      }
-    }
-
-    final enriched = await _enrichAids(allAids);
-    final byId = {
-      for (final b in enriched) '${b['aid']}': b,
-    };
-
-    final sections = <Map<String, dynamic>>[];
-    for (final s in sectionAids) {
-      final items = <Map<String, dynamic>>[
-        for (final id in s.aids)
-          if (byId[id] != null) Map<String, dynamic>.from(byId[id]!),
-      ];
+      final items = _extractItemsFromRoot(box);
       if (items.length < 3) continue;
-      sections.add({'title': s.title, 'items': items});
+      onSection(title, items);
     }
+  }
 
+  Future<Map<String, dynamic>> home() async {
+    final sections = <Map<String, dynamic>>[];
+    await homeStream(
+        (title, items) => sections.add({'title': title, 'items': items}));
     return {'sections': sections};
   }
 

@@ -414,6 +414,13 @@ class ExplorePageData {
 
   final Future<Res<List<ExplorePagePart>>> Function()? loadMultiPart;
 
+  /// Streaming variant of [loadMultiPart]: emit finished sections one by one
+  /// so the explore page can render progressively while the rest is still
+  /// loading ("fetch-and-render"). When set, it takes precedence and
+  /// [loadMultiPart] may be null.
+  final Future<void> Function(void Function(ExplorePagePart part) onPart)?
+      loadMultiPartStream;
+
   /// return a `List` contains `List<Book>` or `ExplorePagePart`
   final Future<Res<List<Object>>> Function(int index)? loadMixed;
 
@@ -423,8 +430,9 @@ class ExplorePageData {
     this.loadPage,
     this.loadNext,
     this.loadMultiPart,
-    this.loadMixed,
-  );
+    this.loadMixed, {
+    this.loadMultiPartStream,
+  });
 }
 
 class ExplorePagePart {

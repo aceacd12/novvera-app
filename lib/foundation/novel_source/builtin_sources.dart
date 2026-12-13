@@ -2,7 +2,10 @@ import 'package:novvera/foundation/appdata.dart';
 import 'package:novvera/foundation/book_source/book_source.dart';
 import 'package:novvera/foundation/consts.dart';
 import 'package:novvera/foundation/novel_api/novel_api_client.dart';
+import 'package:novvera/foundation/novel_backend/huanmeng_client.dart';
+import 'package:novvera/foundation/novel_backend/linovelib_client.dart';
 import 'package:novvera/foundation/novel_backend/novel_http.dart';
+import 'package:novvera/foundation/novel_backend/wenku8_client.dart';
 import 'package:novvera/foundation/novel_source/novel_page_cache.dart';
 import 'package:novvera/foundation/novel_source/novel_paginator.dart';
 import 'package:novvera/foundation/res.dart';
@@ -190,15 +193,17 @@ BookSource _buildSource({
     rankingData: ranking,
   );
 
-  // Explore = site homepage recommendations (like Venera 包子漫画 multipart)
+  // Explore = site homepage recommendations (like Venera 包子漫画 multipart).
+  // Sections stream out ("fetch-and-render") as each one is ready.
   final explorePages = [
     ExplorePageData(
       name,
       ExplorePageType.singlePageWithMultiPart,
       null,
       null,
-      () => _loadHome(key),
       null,
+      null,
+      loadMultiPartStream: (onPart) => _loadHomeStream(key, onPart),
     ),
   ];
 
@@ -338,28 +343,32 @@ Book _itemToBook(Map<String, dynamic> item, String sourceKey) {
   );
 }
 
-Future<Res<List<ExplorePagePart>>> _loadHome(String source) async {
-  try {
-    final data = await NovelApiClient.instance.get(source, '/meta/home');
-    final sections = (data['sections'] as List? ?? []).whereType<Map>();
-    final parts = <ExplorePagePart>[];
-    for (final sec in sections) {
-      final title = (sec['title'] ?? '').toString();
-      if (title.isEmpty) continue;
-      final books = (sec['items'] as List? ?? [])
-          .whereType<Map>()
-          .map((e) => _itemToBook(Map<String, dynamic>.from(e), source))
-          .where((b) => b.id.isNotEmpty && b.title.isNotEmpty)
-          .toList();
-      if (books.isEmpty) continue;
-      parts.add(ExplorePagePart(title, books, null));
-    }
-    if (parts.isEmpty) {
-      return Res.error('主页暂无推荐分区');
-    }
-    return Res(parts);
-  } catch (e) {
-    return Res.error(e.toString());
+/// Explore homepage — stream recommendation sections per built-in source.
+/// Each section is emitted the moment it is ready (fetch-and-render); the
+/// callers above map items through [_itemToBook] for card rendering.
+Future<void> _loadHomeStream(
+  String source,
+  void Function(ExplorePagePart part) onPart,
+) async {
+  await NovelApiClient.instance.init();
+  void emit(String title, List<Map<String, dynamic>> items) {
+    final books = items
+        .map((e) => _itemToBook(Map<String, dynamic>.from(e), source))
+        .where((b) => b.id.isNotEmpty && b.title.isNotEmpty)
+        .toList();
+    if (books.isEmpty) return;
+    onPart(ExplorePagePart(title, books, null));
+  }
+
+  switch (source) {
+    case 'wenku8':
+      await Wenku8Client.instance.homeStream(emit);
+    case 'linovelib':
+      await LinovelibClient.instance.homeStream(emit);
+    case 'huanmeng':
+      await HuanmengClient.instance.homeStream(emit);
+    default:
+      throw Exception('Unknown novel source: $source');
   }
 }
 

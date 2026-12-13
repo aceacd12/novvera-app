@@ -959,7 +959,11 @@ class Wenku8Client {
 
   /// Homepage recommendation blocks — still website HTML (discover unchanged).
   /// Homepage blocks — scrape book IDs only; name/author/cover from App API.
-  Future<Map<String, dynamic>> home() async {
+  /// Sections enrich in parallel and stream out the moment each is done, so
+  /// the explore page renders progressively.
+  Future<void> homeStream(
+    void Function(String title, List<Map<String, dynamic>> items) onSection,
+  ) async {
     // Login-free homepage: wenku8 serves index.php to crawler UAs without a
     // website session (both at the Cloudflare edge and at origin), so the
     // ensureAccount() register/login loop is no longer needed here.
@@ -975,8 +979,6 @@ class Wenku8Client {
     );
     final doc = parseHtml(res.html);
     final sectionAids = <({String title, List<String> aids})>[];
-    final allAids = <String>[];
-    final allSeen = <String>{};
     const skip = [
       '公告',
       '登录',
@@ -1009,23 +1011,26 @@ class Wenku8Client {
         final label = cleanText(a.attributes['title'] ?? a.text);
         if (RegExp(r'更多|查看|登录|注册|首页').hasMatch(label)) continue;
         aids.add(aid);
-        if (allSeen.add(aid)) allAids.add(aid);
       }
       if (aids.length < 3) continue;
       sectionAids.add((title: title, aids: aids));
     }
 
-    final enriched = await _enrichAids(allAids);
-    final byId = {for (final b in enriched) '${b['aid']}': b};
-    final sections = <Map<String, dynamic>>[];
-    for (final s in sectionAids) {
+    await Future.wait(sectionAids.map((s) async {
+      final enriched = await _enrichAids(s.aids);
+      final byId = {for (final b in enriched) '${b['aid']}': b};
       final items = <Map<String, dynamic>>[
         for (final id in s.aids)
           if (byId[id] != null) Map<String, dynamic>.from(byId[id]!),
       ];
-      if (items.length < 3) continue;
-      sections.add({'title': s.title, 'items': items});
-    }
+      if (items.length >= 3) onSection(s.title, items);
+    }));
+  }
+
+  Future<Map<String, dynamic>> home() async {
+    final sections = <Map<String, dynamic>>[];
+    await homeStream(
+        (title, items) => sections.add({'title': title, 'items': items}));
     return {'sections': sections};
   }
 
