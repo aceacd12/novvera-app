@@ -478,6 +478,21 @@ class LinovelibClient {
     }
 
     final doc = parseHtml(html);
+    // 站点在响应里带结果计数："共搜索到N部与"..."相关结果"。
+    // N=0 时页面下方是首页式榜单模块——绝不能解析成搜索结果，
+    // 否则任何关键词都会"搜出"同一批热门书（novel/1 起的默认列表）。
+    final countMatch = RegExp(r'共搜索到(\d+)\s*[部个]').firstMatch(html);
+    if (countMatch != null && int.parse(countMatch.group(1)!) == 0) {
+      Log.info('Linovelib', 'search 0 results for "$keyword"');
+      return {
+        'type': type,
+        'keyword': keyword,
+        'page': page,
+        'pager_max': 0,
+        'max_page': 0,
+        'items': <Map<String, dynamic>>[],
+      };
+    }
     // Unique hit: site 302s to `/novel/{aid}.html`. That detail page also lists
     // related books — scraping every /novel/*.html would inflate results.
     // Prefer the landed book when URL/meta say we are on a detail page.
@@ -495,7 +510,10 @@ class LinovelibClient {
       // No list markup on a detail landing — one detail fetch builds the item.
       items.addAll(await _enrichAids([single!]));
     } else {
-      items.addAll(_extractItemsFromRoot(doc.documentElement ?? doc.body!));
+      // 有结果时只从结果容器提取，避免把页面下方的推荐/榜单模块当结果。
+      final resultList = doc.querySelector('.search-result-list');
+      final root = resultList ?? doc.documentElement ?? doc.body!;
+      items.addAll(_extractItemsFromRoot(root));
       if (items.isEmpty && single != null) {
         Log.info(
           'Linovelib',
