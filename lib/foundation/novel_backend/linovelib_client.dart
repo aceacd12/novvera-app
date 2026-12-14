@@ -9,6 +9,7 @@ import 'package:novvera/foundation/consts.dart';
 import 'package:novvera/foundation/log.dart';
 import 'package:novvera/foundation/novel_backend/chapterlog.dart';
 import 'package:novvera/foundation/novel_backend/linovelib_search_captcha.dart';
+import 'package:novvera/foundation/novel_backend/linovelib_search_results.dart';
 import 'package:novvera/foundation/novel_backend/novel_http.dart';
 import 'package:novvera/network/app_dio.dart';
 import 'package:novvera/network/cloudflare.dart';
@@ -528,10 +529,10 @@ class LinovelibClient {
       // No list markup on a detail landing — one detail fetch builds the item.
       items.addAll(await _enrichAids([single!]));
     } else {
-      // 有结果时只从结果容器提取，避免把页面下方的推荐/榜单模块当结果。
-      final resultList = doc.querySelector('.search-result-list');
-      final root = resultList ?? doc.documentElement ?? doc.body!;
-      items.addAll(_extractItemsFromRoot(root));
+      // 2026-11 起的结果页行结构 = imgbox（无 alt 封面）+ se-result-infos
+      // （标题在 h2.tit a，作者在 bookinfo 的 authorarticle 链接）。通用
+      // 提取器会因封面锚点无文字/无 alt 丢弃全部条目——必须用专用提取。
+      items.addAll(extractLinovelibSearchResults(html, baseUrl: _base));
       if (items.isEmpty && single != null) {
         Log.info(
           'Linovelib',
