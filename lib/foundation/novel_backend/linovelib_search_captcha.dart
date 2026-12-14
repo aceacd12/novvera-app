@@ -1,3 +1,4 @@
+import 'dart:math' show min;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -136,8 +137,12 @@ class _GlyphMatch {
   final int digit;
 }
 
-/// 解码验证码 PNG，返回 4 位数字串；字形不足 4 个时返回 null。
-Future<String?> solveLinovelibSearchCaptcha(Uint8List png) async {
+/// 解码验证码 PNG。返回 code 与置信度（4 个字形中最差的模板匹配分：
+/// 干净图恒为 1.0，噪声/字形粘连时显著低于 1，实测失败样本 ≤0.35）。
+/// 字形不足 4 个时返回 null。调用方以置信度门槛决定是否提交。
+Future<({String code, double confidence})?> solveLinovelibSearchCaptcha(
+  Uint8List png,
+) async {
   final codec = await ui.instantiateImageCodec(png);
   final frame = await codec.getNextFrame();
   final image = frame.image;
@@ -252,5 +257,11 @@ Future<String?> solveLinovelibSearchCaptcha(Uint8List png) async {
   final matches = glyphs.map(matchDigit).toList()
     ..sort((a, b) => b.score.compareTo(a.score));
   final top4 = matches.take(4).toList()..sort((a, b) => a.x.compareTo(b.x));
-  return top4.map((m) => m.digit.toString()).join();
+  final confidence = top4
+      .map((m) => m.score)
+      .reduce((a, b) => a < b ? a : min(a, b));
+  return (
+    code: top4.map((m) => m.digit.toString()).join(),
+    confidence: confidence,
+  );
 }

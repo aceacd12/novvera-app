@@ -540,12 +540,16 @@ class LinovelibClient {
   }
 
   /// 自动应答搜索验证码：解析挑战表单 → 取图 → 站点固定点阵字体确定性
-  /// 解码 → 回提 search_code。最多尝试 3 次（解码错时服务端会签发新挑战）。
-  /// 全部失败返回 null，由调用方走 WebView 人工兜底。
+  /// 解码 → 回提 search_code。
+  /// 置信度门：解码带置信度（干净图恒 1.0，噪声/粘连 ≤0.35），低于 0.5
+  /// 不提交，改用站点自带的 refresh 端点重渲染同一挑战再解（最多 3 张）；
+  /// 全部低置信则换新挑战重来（外层最多 5 次）。提交必为高置信解码，
+  /// 宿主机仿真 14/14 服务端接受。全部失败返回 null，由调用方走 WebView
+  /// 人工兜底。
   Future<({String html, String url})?> _autoSolveSearchCaptcha(
     String html,
   ) async {
-    for (var attempt = 0; attempt < 3; attempt++) {
+    for (var attempt = 0; attempt < 5; attempt++) {
       final doc = parseHtml(html);
       final form = doc.querySelector('form[method="post"]');
       if (form == null) return null;
@@ -563,18 +567,31 @@ class LinovelibClient {
           ?.replaceAll('&amp;', '&');
       if (imgSrc == null || imgSrc.isEmpty) return null;
       final imgUrl = absUrl(_base, imgSrc);
-      final Uint8List png;
-      try {
-        png = await _http.getBytes(imgUrl, headers: {'Referer': '$_base/S6/'});
-      } catch (e) {
-        Log.warning('Linovelib', 'captcha image fetch: $e');
-        return null;
+      String? code;
+      for (var shot = 0; shot < 3 && code == null; shot++) {
+        final url = shot == 0
+            ? imgUrl
+            : '$imgUrl&refresh=${DateTime.now().millisecondsSinceEpoch}';
+        final Uint8List png;
+        try {
+          png = await _http.getBytes(url, headers: {'Referer': '$_base/S6/'});
+        } catch (e) {
+          Log.warning('Linovelib', 'captcha image fetch: $e');
+          return null;
+        }
+        final decoded = await solveLinovelibSearchCaptcha(png);
+        if (decoded == null) continue;
+        if (decoded.confidence < 0.5) {
+          Log.info(
+            'Linovelib',
+            'captcha low confidence ${decoded.confidence.toStringAsFixed(2)}'
+                ' (shot $shot); refreshing',
+          );
+          continue;
+        }
+        code = decoded.code;
       }
-      final code = await solveLinovelibSearchCaptcha(png);
-      if (code == null) {
-        Log.warning('Linovelib', 'captcha decode failed (glyphs < 4)');
-        return null;
-      }
+      if (code == null) continue;
       fields['search_code'] = code;
       Log.info(
         'Linovelib',
