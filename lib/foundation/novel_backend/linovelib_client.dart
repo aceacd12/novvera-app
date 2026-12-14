@@ -410,47 +410,65 @@ class LinovelibClient {
       Log.warning('Linovelib', 'search_guard missing ticket; trying anyway');
     }
 
-    String html;
+    String html = '';
     var finalUrl = '$_base/S6/';
-    try {
-      var res = await _http.postForm(
-        '$_base/S6/',
-        {'searchkey': keyword},
-        headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
-        skipHumanCheck: true,
-      );
-      if (res.html.trim().isEmpty) {
-        await passSearchGuard();
-        res = await _http.postForm(
+    // jieqi 搜索间隔：两次搜索不得少于 5 秒，违者返回"出现错误"页（无
+    // 验证码标记、无计数标记，直接解析会得到空结果——表现为"搜什么都没
+    // 有"）。识别间隔提示，等待站点要求的秒数后重试整轮（POST → 验证码
+    // 自动应答）。
+    for (var round = 0; round < 3; round++) {
+      try {
+        var res = await _http.postForm(
           '$_base/S6/',
           {'searchkey': keyword},
           headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
           skipHumanCheck: true,
         );
+        if (res.html.trim().isEmpty) {
+          await passSearchGuard();
+          res = await _http.postForm(
+            '$_base/S6/',
+            {'searchkey': keyword},
+            headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
+            skipHumanCheck: true,
+          );
+        }
+        html = res.html;
+        finalUrl = res.url;
+      } on CloudflareException {
+        // Dio TLS ≠ browser TLS: cf_clearance from Verify cannot authorize Dio POST.
+        // Searching inside WebView uses the same fingerprint as the cookie.
+        Log.warning(
+          'Linovelib',
+          'Dio POST /S6/ blocked; falling back to WebView search '
+              '(Verify homepage alone cannot fix this)',
+        );
+        final wv = await _searchHtmlViaWebView(keyword);
+        html = wv.html;
+        finalUrl = wv.url;
+        break;
       }
-      html = res.html;
-      finalUrl = res.url;
-    } on CloudflareException {
-      // Dio TLS ≠ browser TLS: cf_clearance from Verify cannot authorize Dio POST.
-      // Searching inside WebView uses the same fingerprint as the cookie.
-      Log.warning(
-        'Linovelib',
-        'Dio POST /S6/ blocked; falling back to WebView search '
-            '(Verify homepage alone cannot fix this)',
-      );
-      final wv = await _searchHtmlViaWebView(keyword);
-      html = wv.html;
-      finalUrl = wv.url;
-    }
 
-    // 搜索触发图片验证码：先用站点自带点阵字体做确定性解码（无 OCR），
-    // 自动提交；失败再退回可见 WebView 让用户过一次。
-    if (_isSearchCaptcha(html)) {
-      final solved = await _autoSolveSearchCaptcha(html);
-      if (solved != null) {
-        html = solved.html;
-        finalUrl = solved.url;
+      // 搜索触发图片验证码：先用站点自带点阵字体做确定性解码（无 OCR），
+      // 自动提交；失败再退回可见 WebView 让用户过一次。
+      if (_isSearchCaptcha(html)) {
+        final solved = await _autoSolveSearchCaptcha(html);
+        if (solved != null) {
+          html = solved.html;
+          finalUrl = solved.url;
+        }
       }
+
+      final interval =
+          RegExp(r'间隔时间不得少于\s*(\d+)\s*秒').firstMatch(html);
+      if (interval == null) break;
+      if (round >= 2) break;
+      final waitSec = int.parse(interval.group(1)!) + 1;
+      Log.info(
+        'Linovelib',
+        'search interval limit; wait ${waitSec}s then retry (round $round)',
+      );
+      await Future<void>.delayed(Duration(seconds: waitSec));
     }
     if (_isSearchCaptcha(html)) {
       Log.warning(
