@@ -13,6 +13,7 @@ import 'package:novvera/network/proxy.dart';
 import '../foundation/app.dart';
 import 'cloudflare.dart';
 import 'cookie_jar.dart';
+import 'wenku8_origin.dart';
 
 export 'package:dio/dio.dart';
 
@@ -199,11 +200,15 @@ class RHttpAdapter implements HttpClientAdapter {
   }
 
   static Map<String, List<String>> _getOverrides() {
+    var result = <String, List<String>>{};
+    // wenku8 origin pin (dynamic discovery + TLS-validated; empty when the
+    // probe has not passed, in which case requests use normal DNS). See
+    // Wenku8OriginPin — this bypasses the CF edge for www.wenku8.net only.
+    result.addAll(Wenku8OriginPin.overrides());
     if (appdata.settings['enableDnsOverrides'] != true) {
-      return {};
+      return result;
     }
     var config = appdata.settings["dnsOverrides"];
-    var result = <String, List<String>>{};
     if (config is Map) {
       for (var entry in config.entries) {
         if (entry.key is String && entry.value is String) {

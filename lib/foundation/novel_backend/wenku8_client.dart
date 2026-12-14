@@ -11,6 +11,7 @@ import 'package:novvera/foundation/log.dart';
 import 'package:novvera/foundation/novel_backend/novel_http.dart';
 import 'package:novvera/network/app_dio.dart';
 import 'package:novvera/network/cloudflare.dart';
+import 'package:novvera/network/wenku8_origin.dart';
 import 'package:novvera/utils/io.dart';
 import 'package:pointycastle/export.dart' as pc;
 
@@ -607,6 +608,10 @@ class Wenku8Client {
 
   Future<void> init() async {
     await _loadAccount();
+    // Warm the origin pin in the background (dynamic discovery + TLS probe;
+    // see Wenku8OriginPin). On dirty egress IPs this moves www.wenku8.net
+    // off the Cloudflare edge entirely.
+    unawaited(Wenku8OriginPin.ensure());
     // Do not hit wenku8.net here. Account/CF only when a wenku8 API path
     // that needs the website session actually runs (e.g. home()).
   }
@@ -616,6 +621,7 @@ class Wenku8Client {
     _refreshTimer = Timer.periodic(_loginRefreshInterval, (_) {
       ensureAccount(forceLogin: true).catchError((Object e) {
         Log.warning('Wenku8', 'periodic ensureAccount: $e');
+        return false;
       });
     });
   }
@@ -967,6 +973,10 @@ class Wenku8Client {
     // (through CF, a browser-fingerprint client still gets challenged); an
     // origin-direct deployment (rhttp DnsSettings pin) removes even that.
     await ensureAccount();
+    // Origin pin: discover + validate the direct origin (first call does the
+    // ~2s TLS probe, later calls are instant). With the pin, this request
+    // bypasses the Cloudflare edge entirely — required on flagged egress IPs.
+    await Wenku8OriginPin.ensure();
     // Homepage transport: the crawler UA passes the Cloudflare edge without
     // any WebView Verify loop; the origin-side login wall (above) is already
     // satisfied by the WAP-minted session cookies carried in the jar.
@@ -974,12 +984,32 @@ class Wenku8Client {
     //   when a stale cf_clearance sits in the cookie jar.
     // - skipHumanCheck avoids the blunt "验证" false positive from the inline
     //   guest login box on the homepage HTML.
-    final res = await _http.getHtml(
-      '$_base/index.php',
-      preferGbk: true,
-      skipHumanCheck: true,
-      headers: {'User-Agent': _botUa, 'x-novvera-keep-ua': '1'},
-    );
+    // - On a flagged egress IP the edge challenges regardless of UA; when
+    //   that happens, re-validate the origin pin (dynamic discovery + TLS
+    //   probe) and retry once through the pinned path, which takes the
+    //   edge out of the loop entirely.
+    final reqHeaders = {
+      'User-Agent': _botUa,
+      'x-novvera-keep-ua': '1',
+    };
+    Future<({int status, String html, String url})> fetchHome() {
+      return _http.getHtml(
+        '$_base/index.php',
+        preferGbk: true,
+        skipHumanCheck: true,
+        headers: reqHeaders,
+      );
+    }
+
+    ({int status, String html, String url}) res;
+    try {
+      res = await fetchHome();
+    } on CloudflareException {
+      await Wenku8OriginPin.ensure(force: true);
+      if (!Wenku8OriginPin.pinned) rethrow;
+      Log.info('Wenku8', 'edge challenged; retrying via pinned origin');
+      res = await fetchHome();
+    }
     final doc = parseHtml(res.html);
     final sectionAids = <({String title, List<String> aids})>[];
     const skip = [
