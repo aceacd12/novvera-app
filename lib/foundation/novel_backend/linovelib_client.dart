@@ -8,6 +8,7 @@ import 'package:novvera/foundation/appdata.dart';
 import 'package:novvera/foundation/consts.dart';
 import 'package:novvera/foundation/log.dart';
 import 'package:novvera/foundation/novel_backend/chapterlog.dart';
+import 'package:novvera/foundation/novel_backend/linovelib_search_captcha.dart';
 import 'package:novvera/foundation/novel_backend/novel_http.dart';
 import 'package:novvera/network/app_dio.dart';
 import 'package:novvera/network/cloudflare.dart';
@@ -52,8 +53,6 @@ const _rankPaths = <String, String>{
 
 final _aidRe = RegExp(r'/novel/(\d+)\.html');
 final _cidRe = RegExp(r'/novel/(\d+)/(\d+)(?:_(\d+))?\.html');
-final _searchJsCookieRe =
-    RegExp(r'document\.cookie="(jieqiSearchJs=[^"]+)"');
 final _spaceRe = RegExp(r'\s+');
 
 /// Dart-side linovelib.com client (replaces Python sidecar).
@@ -71,10 +70,10 @@ class LinovelibClient {
   final _catalogCache = <String, Map<String, dynamic>>{};
 
   Map<String, String> get _uaHeaders => const {
-        'User-Agent': _ua,
-        'Sec-CH-UA-Mobile': '?0',
-        'Sec-CH-UA-Platform': '"Windows"',
-      };
+    'User-Agent': _ua,
+    'Sec-CH-UA-Mobile': '?0',
+    'Sec-CH-UA-Platform': '"Windows"',
+  };
 
   Future<void> init() async {
     try {
@@ -153,10 +152,7 @@ class LinovelibClient {
       }
       return res;
     } on CloudflareException catch (e) {
-      Log.warning(
-        'Linovelib',
-        'Dio GET CF ($e); WebView HTML fallback',
-      );
+      Log.warning('Linovelib', 'Dio GET CF ($e); WebView HTML fallback');
       final html = await _fetchHtmlViaWebView(url);
       return (status: 200, html: html, url: url);
     }
@@ -188,8 +184,10 @@ class LinovelibClient {
           }
           final cookies = await controller.getCookies('$_base/');
           if (cookies != null && cookies.isNotEmpty) {
-            SingleInstanceCookieJar.instance
-                ?.saveFromResponse(Uri.parse('$_base/'), cookies);
+            SingleInstanceCookieJar.instance?.saveFromResponse(
+              Uri.parse('$_base/'),
+              cookies,
+            );
           }
           // Keep app UA pinned to Playwright MCP desktop Chrome.
           appdata.implicitData['ua'] = _ua;
@@ -249,35 +247,13 @@ class LinovelibClient {
   Future<bool> passSearchGuard() async {
     try {
       await _http.getHtml('$_base/', headers: _uaHeaders);
-      await _http.getHtml('$_base/S6/?search_guard=css', headers: _uaHeaders);
-      final js = await _http.getHtml(
-        '$_base/S6/?search_guard=js',
-        headers: _uaHeaders,
-      );
-      final m = _searchJsCookieRe.firstMatch(js.html);
-      if (m != null) {
-        final part = m.group(1)!.split(';').first;
-        final eq = part.indexOf('=');
-        if (eq > 0) {
-          _setCookie(part.substring(0, eq), part.substring(eq + 1));
-        }
-      }
-      // Site JS redeems at 120ms / 800ms / 2000ms; one immediate redeem is often
-      // too early for POST /S6/ to accept the ticket.
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      await _http.getHtml(
-        '$_base/S6/?search_guard=redeem&r=$ts',
-        headers: _uaHeaders,
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 800));
-      await _http.getHtml(
-        '$_base/S6/?search_guard=redeem&r=${DateTime.now().millisecondsSinceEpoch}',
-        headers: _uaHeaders,
-      );
-      final jar = SingleInstanceCookieJar.instance;
-      if (jar == null) return false;
-      final cookies = jar.loadForRequest(Uri.parse('$_base/'));
-      return cookies.any((c) => c.name == 'jieqiSearchTicket');
+      // 2026-11 站点换代：旧 jieqiSearchTicket 票据流（css/js/redeem）已下线，
+      // 三个端点不再签发任何 cookie。新守卫只需会话 cookie：
+      // user_tz（页面内联 JS 写的时区指纹）+ night（主题位，参考实现同款）。
+      // 图片验证码本身由 [search] 内的确定性解码流程处理。
+      _setCookie('user_tz', 'Asia%2FShanghai');
+      _setCookie('night', '1');
+      return true;
     } catch (e) {
       Log.warning('Linovelib', 'search_guard: $e');
       return false;
@@ -286,8 +262,10 @@ class LinovelibClient {
 
   Future<Map<String, dynamic>> rank(String type, int page) async {
     await ensureSession();
-    final path =
-        (_rankPaths[type] ?? _rankPaths['monthvisit']!).replaceAll('{page}', '$page');
+    final path = (_rankPaths[type] ?? _rankPaths['monthvisit']!).replaceAll(
+      '{page}',
+      '$page',
+    );
     final res = await _getHtml('$_base$path');
     final doc = parseHtml(res.html);
     // Rank rows carry name + author + cover — no per-item detail fetches.
@@ -339,7 +317,8 @@ class LinovelibClient {
   Future<Map<String, dynamic>> home() async {
     final sections = <Map<String, dynamic>>[];
     await homeStream(
-        (title, items) => sections.add({'title': title, 'items': items}));
+      (title, items) => sections.add({'title': title, 'items': items}),
+    );
     return {'sections': sections};
   }
 
@@ -394,7 +373,8 @@ class LinovelibClient {
   String? _coverFromScope(Element? scope) {
     if (scope == null) return null;
     for (final img in scope.querySelectorAll('img')) {
-      final raw = img.attributes['data-original'] ??
+      final raw =
+          img.attributes['data-original'] ??
           img.attributes['data-src'] ??
           img.attributes['src'] ??
           '';
@@ -412,11 +392,11 @@ class LinovelibClient {
   ) async {
     await ensureSession();
     if (type == 'author') {
-      final url =
-          '$_base/authorarticle/${Uri.encodeComponent(keyword)}.html';
+      final url = '$_base/authorarticle/${Uri.encodeComponent(keyword)}.html';
       final res = await _getHtml(url);
       final items = _extractItemsFromRoot(
-          parseHtml(res.html).documentElement ?? parseHtml(res.html).body!);
+        parseHtml(res.html).documentElement ?? parseHtml(res.html).body!,
+      );
       return {
         'type': type,
         'keyword': keyword,
@@ -436,54 +416,55 @@ class LinovelibClient {
       var res = await _http.postForm(
         '$_base/S6/',
         {'searchkey': keyword},
-        headers: {
-          'User-Agent': _ua,
-          'Origin': _base,
-          'Referer': '$_base/',
-        },
+        headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
+        skipHumanCheck: true,
       );
       if (res.html.trim().isEmpty) {
         await passSearchGuard();
         res = await _http.postForm(
           '$_base/S6/',
           {'searchkey': keyword},
-          headers: {
-            'User-Agent': _ua,
-            'Origin': _base,
-            'Referer': '$_base/',
-          },
+          headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
+          skipHumanCheck: true,
         );
       }
       html = res.html;
       finalUrl = res.url;
-    } on CloudflareException catch (e) {
+    } on CloudflareException {
       // Dio TLS ≠ browser TLS: cf_clearance from Verify cannot authorize Dio POST.
       // Searching inside WebView uses the same fingerprint as the cookie.
       Log.warning(
         'Linovelib',
-        'Dio POST /S6/ blocked ($e); falling back to WebView search '
-        '(Verify homepage alone cannot fix this)',
+        'Dio POST /S6/ blocked; falling back to WebView search '
+            '(Verify homepage alone cannot fix this)',
       );
       final wv = await _searchHtmlViaWebView(keyword);
       html = wv.html;
       finalUrl = wv.url;
     }
 
-    // 搜索触发图片验证码：打开可见 WebView 让用户过一次。
-    // 通过后站点对该 IP 30 分钟内免验证，cookie 会回写到 Dio 的 jar。
+    // 搜索触发图片验证码：先用站点自带点阵字体做确定性解码（无 OCR），
+    // 自动提交；失败再退回可见 WebView 让用户过一次。
     if (_isSearchCaptcha(html)) {
-      Log.warning('Linovelib', 'search captcha required');
+      final solved = await _autoSolveSearchCaptcha(html);
+      if (solved != null) {
+        html = solved.html;
+        finalUrl = solved.url;
+      }
+    }
+    if (_isSearchCaptcha(html)) {
+      Log.warning(
+        'Linovelib',
+        'search captcha auto-solve failed; human verify',
+      );
       final passed = await _passSearchCaptcha();
       if (passed) {
         try {
           final retry = await _http.postForm(
             '$_base/S6/',
             {'searchkey': keyword},
-            headers: {
-              'User-Agent': _ua,
-              'Origin': _base,
-              'Referer': '$_base/',
-            },
+            headers: {'User-Agent': _ua, 'Origin': _base, 'Referer': '$_base/'},
+            skipHumanCheck: true,
           );
           html = retry.html;
           finalUrl = retry.url;
@@ -492,9 +473,7 @@ class LinovelibClient {
         }
       }
       if (_isSearchCaptcha(html)) {
-        throw Exception(
-          '哔哩轻小说搜索需要人机验证，验证未通过，请稍后重试',
-        );
+        throw Exception('哔哩轻小说搜索需要人机验证，验证未通过，请稍后重试');
       }
     }
 
@@ -503,7 +482,8 @@ class LinovelibClient {
     // related books — scraping every /novel/*.html would inflate results.
     // Prefer the landed book when URL/meta say we are on a detail page.
     final single = _extractAidFromDetailLanding(finalUrl, doc);
-    final onDetail = single != null &&
+    final onDetail =
+        single != null &&
         _aidRe.hasMatch(finalUrl) &&
         doc.querySelectorAll('.search-result-list, .se-result-book').isEmpty;
     final items = <Map<String, dynamic>>[];
@@ -539,6 +519,61 @@ class LinovelibClient {
       'max_page': maxPage,
       'items': items,
     };
+  }
+
+  /// 自动应答搜索验证码：解析挑战表单 → 取图 → 站点固定点阵字体确定性
+  /// 解码 → 回提 search_code。最多尝试 3 次（解码错时服务端会签发新挑战）。
+  /// 全部失败返回 null，由调用方走 WebView 人工兜底。
+  Future<({String html, String url})?> _autoSolveSearchCaptcha(
+    String html,
+  ) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final doc = parseHtml(html);
+      final form = doc.querySelector('form[method="post"]');
+      if (form == null) return null;
+      final action = form.attributes['action'] ?? '';
+      final actionUrl = action.isEmpty ? '$_base/S6/' : absUrl(_base, action);
+      final fields = <String, String>{};
+      for (final input in form.querySelectorAll('input[type="hidden"]')) {
+        final name = input.attributes['name'];
+        if (name == null || name.isEmpty) continue;
+        fields[name] = input.attributes['value'] ?? '';
+      }
+      final imgSrc = form
+          .querySelector('img')
+          ?.attributes['src']
+          ?.replaceAll('&amp;', '&');
+      if (imgSrc == null || imgSrc.isEmpty) return null;
+      final imgUrl = absUrl(_base, imgSrc);
+      final Uint8List png;
+      try {
+        png = await _http.getBytes(imgUrl, headers: {'Referer': '$_base/S6/'});
+      } catch (e) {
+        Log.warning('Linovelib', 'captcha image fetch: $e');
+        return null;
+      }
+      final code = await solveLinovelibSearchCaptcha(png);
+      if (code == null) {
+        Log.warning('Linovelib', 'captcha decode failed (glyphs < 4)');
+        return null;
+      }
+      fields['search_code'] = code;
+      Log.info(
+        'Linovelib',
+        'captcha auto-submit code=$code challenge=${fields['search_challenge'] ?? '-'}',
+      );
+      final res = await _http.postForm(
+        actionUrl,
+        fields,
+        headers: {'Origin': _base, 'Referer': '$_base/S6/'},
+        skipHumanCheck: true,
+      );
+      html = res.html;
+      if (!_isSearchCaptcha(html)) {
+        return (html: html, url: res.url);
+      }
+    }
+    return null;
   }
 
   /// When search lands on a book detail page (1 match), pull that aid.
@@ -609,7 +644,9 @@ class LinovelibClient {
             submitted = true;
             // Seed jar cookies into WebView, then redeem search_guard & POST.
             await _injectJarCookies(controller);
-            await controller.evaluateJavascript(source: '''
+            await controller.evaluateJavascript(
+              source:
+                  '''
 (async function() {
   try {
     await fetch('/S6/?search_guard=css', {credentials:'include'});
@@ -634,7 +671,8 @@ class LinovelibClient {
     window.__linovelibSearchErr = String(e);
   }
 })();
-''');
+''',
+            );
             return;
           }
 
@@ -657,7 +695,8 @@ class LinovelibClient {
             return;
           }
           // Unique search hit: site redirects to `/novel/{aid}.html`.
-          final singleHit = _aidRe.hasMatch(href) ||
+          final singleHit =
+              _aidRe.hasMatch(href) ||
               html.contains('og:novel:book_name') ||
               html.contains('property="og:novel:book_name"');
           if (href.contains('/S6') ||
@@ -669,8 +708,10 @@ class LinovelibClient {
             // Persist WebView cookies (incl. cf_clearance) back to Dio jar.
             final cookies = await controller.getCookies('$_base/');
             if (cookies != null && cookies.isNotEmpty) {
-              SingleInstanceCookieJar.instance
-                  ?.saveFromResponse(Uri.parse('$_base/'), cookies);
+              SingleInstanceCookieJar.instance?.saveFromResponse(
+                Uri.parse('$_base/'),
+                cookies,
+              );
             }
             appdata.implicitData['ua'] = _ua;
             appdata.writeImplicitData();
@@ -738,30 +779,32 @@ class LinovelibClient {
           ? i + _enrichConcurrency
           : aids.length;
       final batch = aids.sublist(i, end);
-      final parts = await Future.wait(batch.map((aid) async {
-        try {
-          final info = await bookDetail(aid);
-          if (info['hollow'] == true) {
-            Log.warning('Linovelib', 'enrich skip hollow aid=$aid');
+      final parts = await Future.wait(
+        batch.map((aid) async {
+          try {
+            final info = await bookDetail(aid);
+            if (info['hollow'] == true) {
+              Log.warning('Linovelib', 'enrich skip hollow aid=$aid');
+              return null;
+            }
+            final author = '${info['author_raw'] ?? info['author'] ?? ''}';
+            final cover = '${info['cover'] ?? ''}'.trim();
+            return <String, dynamic>{
+              'aid': aid,
+              'name': '${info['name'] ?? ''}',
+              'author': author,
+              'author_raw': author,
+              'cover': cover.isNotEmpty ? cover : linovelibCoverUrl(aid),
+              'status': '${info['status'] ?? ''}',
+              'update_time': '${info['update_time'] ?? ''}',
+              'intro': '${info['intro'] ?? ''}',
+            };
+          } catch (e) {
+            Log.warning('Linovelib', 'enrich aid=$aid: $e');
             return null;
           }
-          final author = '${info['author_raw'] ?? info['author'] ?? ''}';
-          final cover = '${info['cover'] ?? ''}'.trim();
-          return <String, dynamic>{
-            'aid': aid,
-            'name': '${info['name'] ?? ''}',
-            'author': author,
-            'author_raw': author,
-            'cover': cover.isNotEmpty ? cover : linovelibCoverUrl(aid),
-            'status': '${info['status'] ?? ''}',
-            'update_time': '${info['update_time'] ?? ''}',
-            'intro': '${info['intro'] ?? ''}',
-          };
-        } catch (e) {
-          Log.warning('Linovelib', 'enrich aid=$aid: $e');
-          return null;
-        }
-      }));
+        }),
+      );
       out.addAll(parts);
     }
     return [
@@ -786,7 +829,8 @@ class LinovelibClient {
     var cover = preferHttps(absUrl(_base, _meta(doc, ['og:image', 'pic'])));
     // Soft error / empty shells (e.g. search hit aid=5272, ~1.6KB, no meta).
     final looksError = name.toLowerCase() == 'error';
-    final looksShell = res.html.length < 3000 &&
+    final looksShell =
+        res.html.length < 3000 &&
         name.isEmpty &&
         authorRaw.isEmpty &&
         cover.isEmpty;
@@ -821,9 +865,7 @@ class LinovelibClient {
     if (intro.isEmpty) {
       intro = _meta(doc, ['og:description', 'description']) ?? '';
     }
-    intro = intro
-        .replaceFirst(RegExp(r'^.*?内容简介[：:]'), '')
-        .trim();
+    intro = intro.replaceFirst(RegExp(r'^.*?内容简介[：:]'), '').trim();
     if (_looksLikeSiteNotice(intro)) {
       intro = _meta(doc, ['og:description', 'description']) ?? '';
     }
@@ -872,8 +914,7 @@ class LinovelibClient {
       );
       var volName = cleanText(nameEl?.text);
       if (volName.isEmpty) {
-        volName =
-            '第${(catalog['volumes'] as List).length + 1}卷';
+        volName = '第${(catalog['volumes'] as List).length + 1}卷';
       }
       final chapters = <Map<String, dynamic>>[];
       var seq = 0;
@@ -923,8 +964,10 @@ class LinovelibClient {
       'aid': catalog['aid'],
       'title': catalog['title'],
       'volume_count': volumes.length,
-      'chapter_count':
-          volumes.fold<int>(0, (n, v) => n + (v['chapters'] as List).length),
+      'chapter_count': volumes.fold<int>(
+        0,
+        (n, v) => n + (v['chapters'] as List).length,
+      ),
       'volumes': volumes,
     };
   }
@@ -975,26 +1018,23 @@ class LinovelibClient {
         if (_looksLikeCssSnippet(cleaned)) continue;
         pTexts.add(cleaned);
       } else if (node.localName == 'img') {
-        final src = preferHttps(absUrl(
-          _base,
-          node.attributes['data-src'] ?? node.attributes['src'],
-        ));
+        final src = preferHttps(
+          absUrl(_base, node.attributes['data-src'] ?? node.attributes['src']),
+        );
         if (src.isNotEmpty) images.add(src);
       } else {
         for (final img in node.querySelectorAll('img')) {
-          final src = preferHttps(absUrl(
-            _base,
-            img.attributes['data-src'] ?? img.attributes['src'],
-          ));
+          final src = preferHttps(
+            absUrl(_base, img.attributes['data-src'] ?? img.attributes['src']),
+          );
           if (src.isNotEmpty && !images.contains(src)) images.add(src);
         }
       }
     }
     for (final img in tc.querySelectorAll('img')) {
-      final src = preferHttps(absUrl(
-        _base,
-        img.attributes['data-src'] ?? img.attributes['src'],
-      ));
+      final src = preferHttps(
+        absUrl(_base, img.attributes['data-src'] ?? img.attributes['src']),
+      );
       if (src.isNotEmpty && !images.contains(src)) images.add(src);
     }
 
@@ -1208,7 +1248,9 @@ class LinovelibClient {
             // Still on CF interstitial — wait for next navigation.
             return;
           }
-          await controller.evaluateJavascript(source: '''
+          await controller.evaluateJavascript(
+            source:
+                '''
 window.__linovelibCover = null;
 (async function() {
   try {
@@ -1231,7 +1273,8 @@ window.__linovelibCover = null;
     window.__linovelibCover = 'ERR:' + String(e);
   }
 })();
-''');
+''',
+          );
           String? b64;
           for (var i = 0; i < 60; i++) {
             await Future<void>.delayed(const Duration(milliseconds: 100));
@@ -1251,14 +1294,14 @@ window.__linovelibCover = null;
           }
           final bytes = base64Decode(b64);
           if (!_looksLikeImageBytes(bytes)) {
-            throw Exception(
-              'WebView cover not image (${bytes.length}B)',
-            );
+            throw Exception('WebView cover not image (${bytes.length}B)');
           }
           final cookies = await controller.getCookies('$_base/');
           if (cookies != null && cookies.isNotEmpty) {
-            SingleInstanceCookieJar.instance
-                ?.saveFromResponse(Uri.parse('$_base/'), cookies);
+            SingleInstanceCookieJar.instance?.saveFromResponse(
+              Uri.parse('$_base/'),
+              cookies,
+            );
           }
           appdata.implicitData['ua'] = _ua;
           appdata.writeImplicitData();

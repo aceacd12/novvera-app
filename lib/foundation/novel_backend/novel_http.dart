@@ -22,7 +22,8 @@ String absUrl(String base, String? href) {
 /// Resolve cover/image URL preferring lazy-load attributes over placeholder [src].
 String lazyImgSrc(Element? img, String base) {
   if (img == null) return '';
-  final raw = img.attributes['data-original'] ??
+  final raw =
+      img.attributes['data-original'] ??
       img.attributes['data-src'] ??
       img.attributes['data-lazy'] ??
       img.attributes['data-url'] ??
@@ -104,7 +105,8 @@ int? parseHtmlMaxPage(Document doc) {
     '#pagelink a.last, #pagelink a.Last, a.last, .pagination a.last',
   )) {
     final href = a.attributes['href'] ?? '';
-    final m = RegExp(r'[?&]page=(\d+)').firstMatch(href) ??
+    final m =
+        RegExp(r'[?&]page=(\d+)').firstMatch(href) ??
         RegExp(r'/(\d+)\.html').firstMatch(href);
     if (m != null) {
       consider(int.tryParse(m.group(1)!));
@@ -143,7 +145,12 @@ int? parseHtmlMaxPage(Document doc) {
 /// When [parsed] is set (from `#pagestats` / `a.last`), always prefer it.
 /// Soft `page+1` is only for a single source with a full page and no pager;
 /// callers that merge several searches must use [mergeSearchMaxPage] instead.
-int inferMaxPage(int page, int itemCount, {int fullPageSize = 10, int? parsed}) {
+int inferMaxPage(
+  int page,
+  int itemCount, {
+  int fullPageSize = 10,
+  int? parsed,
+}) {
   if (parsed != null && parsed >= 1) {
     return parsed < page ? page : parsed;
   }
@@ -291,6 +298,7 @@ class NovelHttp {
     Map<String, String> form, {
     bool preferGbk = false,
     Map<String, String>? headers,
+    bool skipHumanCheck = false,
   }) async {
     return _guardDio(() async {
       final res = await _dio.post<List<int>>(
@@ -310,8 +318,30 @@ class NovelHttp {
       final bytes = Uint8List.fromList(res.data ?? const []);
       final html = decodeHtmlBytes(bytes, preferGbk: preferGbk);
       final finalUrl = res.realUri.toString();
-      throwIfSliderOrHumanCheck(finalUrl.isNotEmpty ? finalUrl : url, html);
+      if (!skipHumanCheck) {
+        throwIfSliderOrHumanCheck(finalUrl.isNotEmpty ? finalUrl : url, html);
+      }
       return (status: res.statusCode ?? 0, html: html, url: finalUrl);
+    });
+  }
+
+  /// 原始字节 GET（验证码图片等二进制资源）。不做 human-check 关键词检测。
+  Future<Uint8List> getBytes(String url, {Map<String, String>? headers}) async {
+    return _guardDio(() async {
+      final res = await _dio.get<List<int>>(
+        url,
+        options: Options(
+          responseType: ResponseType.bytes,
+          followRedirects: true,
+          headers: {
+            ..._forcedUaHeaders,
+            if (defaultReferer != null) 'Referer': defaultReferer!,
+            'Accept': 'image/*,*/*;q=0.8',
+            ...?headers,
+          },
+        ),
+      );
+      return Uint8List.fromList(res.data ?? const []);
     });
   }
 
