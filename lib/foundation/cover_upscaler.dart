@@ -10,7 +10,7 @@ import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:image/image.dart' as imgpkg;
 import 'package:novvera/foundation/app.dart';
 import 'package:novvera/foundation/log.dart';
-import 'package:novvera/foundation/novel_backend/novel_http.dart';
+import 'package:novvera/network/images.dart';
 
 /// 封面/插画超分服务：Real-CUGAN 两级模型（2x 快档 + 4x 高清档，均内置）。
 ///
@@ -31,14 +31,17 @@ class CoverUpscaler {
   OrtSession? _session4x;
   final _pending = <String>{};
   final _done = <String>{};
-  final _queue = <(String, int)>[];
+  final _queue = <(String, int, String?, String?)>[];
   bool _draining = false;
 
-  NovelHttp? _http;
-  NovelHttp get _imgHttp => _http ??= NovelHttp();
-
-  /// 每完成一张 +1；UI 层用 ValueListenableBuilder 监听实现热替换。
+  /// 每完成一张 +1；UI 层可用 [versionOf] 精确监听单个 URL，避免整页重绘。
   final ValueNotifier<int> version = ValueNotifier(0);
+
+  final Map<String, ValueNotifier<int>> _urlVersions = {};
+
+  /// 某个封面 URL 专属的完成通知器：只有该 URL 的 SR 落盘才触发重建。
+  ValueNotifier<int> versionOf(String coverUrl) =>
+      _urlVersions.putIfAbsent(coverUrl, () => ValueNotifier<int>(0));
 
   Directory? _dir;
   Future<Directory> _srDir() async {
@@ -96,18 +99,25 @@ class CoverUpscaler {
       _done.contains('$coverUrl#$scale') ||
       _pending.contains('$coverUrl#$scale');
 
-  void enqueue(String coverUrl, {int scale = 2}) {
+  /// 排队超分。[sourceKey]/[cid] 用于走源特定抓图逻辑（linovelib CF /
+  /// wenku8 App API / huanmeng cover resolve）。已落盘则视为完成跳过。
+  void enqueue(String coverUrl,
+      {int scale = 2, String? sourceKey, String? cid}) {
     final key = '$coverUrl#$scale';
     if (coverUrl.isEmpty || isHandled(coverUrl, scale)) return;
+    if (lookupSync(coverUrl, scale: scale, fallback: false) != null) {
+      _done.add(key);
+      return;
+    }
     _pending.add(key);
-    _queue.add((coverUrl, scale));
+    _queue.add((coverUrl, scale, sourceKey, cid));
     unawaited(_drain());
   }
 
   /// 渐进式：先 2x（快档）再 4x（终档）。详情页/大图用。
-  void enqueueProgressive(String coverUrl) {
-    enqueue(coverUrl, scale: 2);
-    enqueue(coverUrl, scale: 4);
+  void enqueueProgressive(String coverUrl, {String? sourceKey, String? cid}) {
+    enqueue(coverUrl, scale: 2, sourceKey: sourceKey, cid: cid);
+    enqueue(coverUrl, scale: 4, sourceKey: sourceKey, cid: cid);
   }
 
   Future<void> _drain() async {
@@ -117,11 +127,13 @@ class CoverUpscaler {
       // 2x 档优先（列表先受益），4x 档其后。
       _queue.sort((a, b) => a.$2.compareTo(b.$2));
       while (_queue.isNotEmpty) {
-        final (url, scale) = _queue.removeAt(0);
+        final (url, scale, sourceKey, cid) = _queue.removeAt(0);
         try {
-          await _upscale(url, scale);
+          await _upscale(url, scale, sourceKey, cid);
           _done.add('$url#$scale');
           version.value++;
+          // 只通知该 URL 的监听者：瓦片逐个即时替换，而不是整页重绘。
+          _urlVersions[url]?.value++;
         } catch (e) {
           Log.warning('CoverUpscaler', '${scale}x $url: $e');
         }
@@ -141,20 +153,21 @@ class CoverUpscaler {
         await OnnxRuntime().createSessionFromAsset(_model2xAsset);
   }
 
-  Future<Uint8List> _fetchOriginal(String coverUrl) async {
-    final uri = Uri.parse(coverUrl);
-    final referer = uri.host.contains('wenku8')
-        ? 'https://www.wenku8.net/'
-        : '${uri.scheme}://${uri.host}/';
-    final bytes =
-        await _imgHttp.getBytes(coverUrl, headers: {'Referer': referer});
-    if (bytes.isEmpty) throw 'cover fetch empty';
-    return bytes;
+  Future<Uint8List> _fetchOriginal(
+      String coverUrl, String? sourceKey, String? cid) async {
+    // 复用 app 的缩略图下载链：按源处理 linovelib CF / wenku8 App API /
+    // huanmeng cover 解析 / headers / 本地缓存。
+    await for (final p in ImageDownloader.loadThumbnail(coverUrl, sourceKey, cid)) {
+      final b = p.imageBytes;
+      if (b != null && b.isNotEmpty) return b;
+    }
+    throw 'cover fetch empty';
   }
 
-  Future<void> _upscale(String coverUrl, int scale) async {
+  Future<void> _upscale(
+      String coverUrl, int scale, String? sourceKey, String? cid) async {
     final session = await _ensureSession(scale);
-    final origBytes = await _fetchOriginal(coverUrl);
+    final origBytes = await _fetchOriginal(coverUrl, sourceKey, cid);
     final src = await Isolate.run(() => _decodeRgba(origBytes));
     final outW = src.width * scale, outH = src.height * scale;
     final canvas = Uint8List(outW * outH * 3);

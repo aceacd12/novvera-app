@@ -5,7 +5,19 @@ ImageProvider? _findImageProvider(Book comic) {
   if (comic is LocalBook) {
     image = LocalBookImageProvider(comic);
   } else if (comic is History) {
-    image = HistoryImageProvider(comic);
+    final url = comic.cover.trim();
+    if (url.contains('/') && comic.sourceKey != 'local') {
+      final sr = CoverUpscaler.instance.lookupSync(url, scale: 2);
+      if (sr != null) {
+        image = FileImage(sr);
+      } else {
+        image = HistoryImageProvider(comic);
+        CoverUpscaler.instance.enqueue(url,
+            scale: 2, sourceKey: comic.sourceKey, cid: comic.id);
+      }
+    } else {
+      image = HistoryImageProvider(comic);
+    }
   } else if (comic.sourceKey == 'local') {
     var localComic = LocalManager().find(comic.id, BookType.local);
     if (localComic == null) {
@@ -24,7 +36,8 @@ ImageProvider? _findImageProvider(Book comic) {
         cid: comic.id,
         fallbackToLocalCover: comic is FavoriteItem,
       );
-      CoverUpscaler.instance.enqueue(comic.cover, scale: 2);
+      CoverUpscaler.instance.enqueue(comic.cover,
+          scale: 2, sourceKey: comic.sourceKey, cid: comic.id);
     }
   }
   return image;
@@ -219,9 +232,9 @@ class BookTile extends StatelessWidget {
   }
 
   Widget buildImage(BuildContext context) {
-    // 监听 SR 完成通知：超分落盘后即时热替换（无需重进页面）。
+    // 监听该封面 URL 的 SR 完成通知：只重建这一张，落盘即热替换。
     return ValueListenableBuilder<int>(
-      valueListenable: CoverUpscaler.instance.version,
+      valueListenable: CoverUpscaler.instance.versionOf(comic.cover),
       builder: (context, _, __) {
         var image = _findImageProvider(comic);
         if (image == null) {
@@ -1704,17 +1717,22 @@ class SimpleBookTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    var image = _findImageProvider(comic);
-
-    Widget child = image == null
-        ? const SizedBox()
-        : AnimatedImage(
-            image: image,
-            width: double.infinity,
-            height: double.infinity,
-            fit: BoxFit.cover,
-            filterQuality: FilterQuality.medium,
-          );
+    // 首页 History / 聚合搜索等用 SimpleBookTile：同样接 SR 热替换。
+    Widget child = ValueListenableBuilder<int>(
+      valueListenable: CoverUpscaler.instance.versionOf(comic.cover),
+      builder: (context, _, __) {
+        var image = _findImageProvider(comic);
+        return image == null
+            ? const SizedBox()
+            : AnimatedImage(
+                image: image,
+                width: double.infinity,
+                height: double.infinity,
+                fit: BoxFit.cover,
+                filterQuality: FilterQuality.medium,
+              );
+      },
+    );
 
     child = Container(
       width: 98,

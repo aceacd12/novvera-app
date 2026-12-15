@@ -37,11 +37,15 @@ void main(List<String> args) {
     final scale =
         int.tryParse((params['scale'] ?? '2').toString()) ?? 2;
     final progressive = (params['progressive'] ?? '').toString() == '1';
+    final sourceKey = params['sourceKey']?.toString();
+    final cid = params['cid']?.toString();
     final sw = Stopwatch()..start();
     if (progressive) {
-      CoverUpscaler.instance.enqueueProgressive(url);
+      CoverUpscaler.instance
+          .enqueueProgressive(url, sourceKey: sourceKey, cid: cid);
     } else {
-      CoverUpscaler.instance.enqueue(url, scale: scale);
+      CoverUpscaler.instance
+          .enqueue(url, scale: scale, sourceKey: sourceKey, cid: cid);
     }
     final want = progressive ? 4 : scale;
     File? f;

@@ -373,14 +373,26 @@ class _BookPageState extends LoadingState<BookPage, BookDetails>
                 height: 144,
                 width: 144 * 0.72,
                 clipBehavior: Clip.antiAlias,
-                child: AnimatedImage(
-                  image: CachedImageProvider(
-                    _displayCover,
-                    sourceKey: book.sourceKey,
-                    cid: book.id,
-                  ),
-                  width: double.infinity,
-                  height: double.infinity,
+                child: ValueListenableBuilder<int>(
+                  valueListenable:
+                      CoverUpscaler.instance.versionOf(_displayCover),
+                  builder: (context, _, __) {
+                    final url = _displayCover;
+                    CoverUpscaler.instance.enqueueProgressive(url,
+                        sourceKey: book.sourceKey, cid: book.id);
+                    final sr = CoverUpscaler.instance.lookupSync(url, scale: 4);
+                    return AnimatedImage(
+                      image: sr != null
+                          ? FileImage(sr)
+                          : CachedImageProvider(
+                              url,
+                              sourceKey: book.sourceKey,
+                              cid: book.id,
+                            ),
+                      width: double.infinity,
+                      height: double.infinity,
+                    );
+                  },
                 ),
               ),
             ),
@@ -796,11 +808,17 @@ class _BookPageState extends LoadingState<BookPage, BookDetails>
   }
 
   void _viewCover(BuildContext context) {
-    final imageProvider = CachedImageProvider(
-      _displayCover,
-      sourceKey: book.sourceKey,
-      cid: book.id,
-    );
+    final url = _displayCover;
+    CoverUpscaler.instance.enqueueProgressive(url,
+        sourceKey: book.sourceKey, cid: book.id);
+    final sr = CoverUpscaler.instance.lookupSync(url, scale: 4);
+    final ImageProvider imageProvider = sr != null
+        ? FileImage(sr)
+        : CachedImageProvider(
+            url,
+            sourceKey: book.sourceKey,
+            cid: book.id,
+          );
 
     context.to(
       () => _CoverViewer(
@@ -813,11 +831,15 @@ class _BookPageState extends LoadingState<BookPage, BookDetails>
 
   void _saveCover(BuildContext context) async {
     try {
-      final imageProvider = CachedImageProvider(
-        _displayCover,
-        sourceKey: book.sourceKey,
-        cid: book.id,
-      );
+      final url = _displayCover;
+      final sr = CoverUpscaler.instance.lookupSync(url, scale: 4);
+      final ImageProvider imageProvider = sr != null
+          ? FileImage(sr)
+          : CachedImageProvider(
+              url,
+              sourceKey: book.sourceKey,
+              cid: book.id,
+            );
 
       final imageStream = imageProvider.resolve(const ImageConfiguration());
       final completer = Completer<Uint8List>();
@@ -1279,10 +1301,11 @@ class _BookPageLoadingPlaceHolder extends StatelessWidget {
     if (cover != null) {
       // 详情页大图：4x 超分档（渐进 2x → 4x），SR 落盘后即时热替换。
       child = ValueListenableBuilder<int>(
-        valueListenable: CoverUpscaler.instance.version,
+        valueListenable: CoverUpscaler.instance.versionOf(cover!),
         builder: (context, _, __) {
           // 打开详情页即排队渐进超分（2x 快档 → 4x 终档），幂等。
-          CoverUpscaler.instance.enqueueProgressive(cover!);
+          CoverUpscaler.instance.enqueueProgressive(cover!,
+              sourceKey: sourceKey, cid: cid);
           final sr = CoverUpscaler.instance.lookupSync(cover!, scale: 4);
           return AnimatedImage(
             image: sr != null
