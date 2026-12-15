@@ -16,6 +16,7 @@ import 'package:novvera/foundation/appdata.dart';
 import 'package:novvera/foundation/book_source/book_source.dart';
 import 'package:novvera/foundation/book_type.dart';
 import 'package:novvera/foundation/consts.dart';
+import 'package:novvera/foundation/cover_upscaler.dart';
 import 'package:novvera/foundation/favorites.dart';
 import 'package:novvera/foundation/history.dart';
 import 'package:novvera/foundation/image_provider/cached_image.dart';

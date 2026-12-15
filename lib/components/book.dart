@@ -13,12 +13,19 @@ ImageProvider? _findImageProvider(Book comic) {
     }
     image = FileImage(localComic.coverFile);
   } else {
-    image = CachedImageProvider(
-      comic.cover,
-      sourceKey: comic.sourceKey,
-      cid: comic.id,
-      fallbackToLocalCover: comic is FavoriteItem,
-    );
+    // 封面超分优先：SR 缓存命中直接用文件；否则原图 + 后台排队超分。
+    final sr = CoverUpscaler.instance.lookupSync(comic.cover);
+    if (sr != null) {
+      image = FileImage(sr);
+    } else {
+      image = CachedImageProvider(
+        comic.cover,
+        sourceKey: comic.sourceKey,
+        cid: comic.id,
+        fallbackToLocalCover: comic is FavoriteItem,
+      );
+      CoverUpscaler.instance.enqueue(comic.cover);
+    }
   }
   return image;
 }
@@ -216,10 +223,6 @@ class BookTile extends StatelessWidget {
     if (image == null) {
       return const SizedBox();
     }
-    // 封面按展示宽度的 2 倍解码（约 440px），避免整图解码造成的内存峰值
-    // 与列表滚动掉帧；详情页大图不受影响（provider 每次调用独立构造）。
-    final cacheWidth = (MediaQuery.devicePixelRatioOf(context) * 220).round();
-    image = ResizeImage.resizeIfNeeded(cacheWidth, null, image);
     return AnimatedImage(
       image: image,
       fit: BoxFit.cover,
