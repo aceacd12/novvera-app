@@ -118,7 +118,6 @@ flutter:
     - assets/opencc.txt
     - assets/simhei.ttf
     - assets/models/rcugan_pro_2x.onnx
-    - assets/models/rcugan_v3_4x.onnx
 
 flutter_to_arch:
   name: Novvera

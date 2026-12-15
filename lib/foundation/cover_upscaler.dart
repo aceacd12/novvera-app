@@ -25,12 +25,10 @@ class CoverUpscaler {
   static final CoverUpscaler instance = CoverUpscaler._();
 
   static const _model2xAsset = 'assets/models/rcugan_pro_2x.onnx';
-  static const _model4xAsset = 'assets/models/rcugan_v3_4x.onnx';
   static const _srDirName = 'covers_sr';
   static const _maxCacheFiles = 500;
 
   OrtSession? _session2x;
-  OrtSession? _session4x;
   final _pending = <String>{};
   final _done = <String>{};
   final _queue = <(String, int, String?, String?)>[];
@@ -273,11 +271,7 @@ class CoverUpscaler {
     }
   }
 
-  Future<OrtSession> _ensureSession(int scale) async {
-    if (scale == 4) {
-      return _session4x ??=
-          await OnnxRuntime().createSessionFromAsset(_model4xAsset);
-    }
+  Future<OrtSession> _ensureSession() async {
     return _session2x ??=
         await OnnxRuntime().createSessionFromAsset(_model2xAsset);
   }
@@ -295,7 +289,27 @@ class CoverUpscaler {
 
   Future<void> _upscale(
       String coverUrl, int scale, String? sourceKey, String? cid) async {
-    final session = await _ensureSession(scale);
+    if (scale == 4) {
+      // 4x 档不再使用 weights_v3 4x 模型：实测其输出在显示尺寸下比 2x 更糊
+      // 且带光晕（grad 37.2 vs 2x 41.8，光晕 1.75%）。改为 2x 结果 ×2 三次
+      // 插值放大——观感与 2x 一致、零光晕、无额外推理、省 5.6MB 模型。
+      final p2 = await _srPath(coverUrl, 2);
+      if (!await File(p2).exists()) {
+        await _upscale(coverUrl, 2, sourceKey, cid);
+        _queue.removeWhere((j) => j.$1 == coverUrl && j.$2 == 2);
+        _pending.remove('$coverUrl#2');
+        _done.add('$coverUrl#2');
+      }
+      final bytes2 = await File(p2).readAsBytes();
+      final jpg4 = await Isolate.run(() => _resize2xJpg(bytes2));
+      final path = await _srPath(coverUrl, 4);
+      final f = File(path);
+      await f.parent.create(recursive: true);
+      await f.writeAsBytes(jpg4, flush: true);
+      await _capCacheFiles();
+      return;
+    }
+    final session = await _ensureSession();
     final origBytes = await _fetchOriginal(coverUrl, sourceKey, cid);
     final src = await Isolate.run(() => _decodeRgba(origBytes));
     final outW = src.width * scale, outH = src.height * scale;
@@ -446,6 +460,17 @@ void _composite(List flat, int tw, int th, int outX0, int outY0, int coreX0,
       canvas[di + 2] = (flat[2 * planeLen + srcBase] as num).toInt();
     }
   }
+}
+
+/// 2x SR 结果（JPEG bytes）→ ×2 三次插值放大为 4x JPEG（与 2x 同观感）。
+Uint8List _resize2xJpg(Uint8List bytes) {
+  final im = imgpkg.decodeImage(bytes);
+  if (im == null) throw 'decode 2x failed';
+  final big = imgpkg.copyResize(im,
+      width: im.width * 2,
+      height: im.height * 2,
+      interpolation: imgpkg.Interpolation.cubic);
+  return imgpkg.encodeJpg(big, quality: 92);
 }
 
 /// RGB(uint8) 画布 → JPEG。
