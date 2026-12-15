@@ -34,19 +34,31 @@ void main(List<String> args) {
     developer.registerExtension('ext.novvera.srTest', (method, params) async {
     final url = params['url'] ??
         'https://www.linovelib.com/files/article/image/2/2014/2014s.jpg';
+    final scale =
+        int.tryParse((params['scale'] ?? '2').toString()) ?? 2;
+    final progressive = (params['progressive'] ?? '').toString() == '1';
     final sw = Stopwatch()..start();
-    CoverUpscaler.instance.enqueue(url);
+    if (progressive) {
+      CoverUpscaler.instance.enqueueProgressive(url);
+    } else {
+      CoverUpscaler.instance.enqueue(url, scale: scale);
+    }
+    final want = progressive ? 4 : scale;
     File? f;
-    for (var i = 0; i < 40; i++) {
+    for (var i = 0; i < 120; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
-      f = CoverUpscaler.instance.lookupSync(url);
+      f = CoverUpscaler.instance
+          .lookupSync(url, scale: want, fallback: false);
       if (f != null && f.lengthSync() > 0) break;
     }
     sw.stop();
+    final f2 = CoverUpscaler.instance.lookupSync(url, scale: 2, fallback: false);
     return developer.ServiceExtensionResponse.result(json.encode({
       'url': url,
+      'scale': want,
       'srFile': f?.path,
       'size': f?.lengthSync(),
+      'size2x': f2?.lengthSync(),
       'elapsedMs': sw.elapsedMilliseconds,
       'ok': f != null && (f?.lengthSync() ?? 0) > 0,
     }));
@@ -56,6 +68,7 @@ void main(List<String> args) {
     runZonedGuarded(() async {
       WidgetsFlutterBinding.ensureInitialized();
       await init();
+      unawaited(CoverUpscaler.instance.purgeLegacyCache());
       runApp(const MyApp());
       if (App.isDesktop) {
         await windowManager.ensureInitialized();

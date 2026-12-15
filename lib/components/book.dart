@@ -14,7 +14,7 @@ ImageProvider? _findImageProvider(Book comic) {
     image = FileImage(localComic.coverFile);
   } else {
     // 封面超分优先：SR 缓存命中直接用文件；否则原图 + 后台排队超分。
-    final sr = CoverUpscaler.instance.lookupSync(comic.cover);
+    final sr = CoverUpscaler.instance.lookupSync(comic.cover, scale: 2);
     if (sr != null) {
       image = FileImage(sr);
     } else {
@@ -24,7 +24,7 @@ ImageProvider? _findImageProvider(Book comic) {
         cid: comic.id,
         fallbackToLocalCover: comic is FavoriteItem,
       );
-      CoverUpscaler.instance.enqueue(comic.cover);
+      CoverUpscaler.instance.enqueue(comic.cover, scale: 2);
     }
   }
   return image;
@@ -219,15 +219,21 @@ class BookTile extends StatelessWidget {
   }
 
   Widget buildImage(BuildContext context) {
-    var image = _findImageProvider(comic);
-    if (image == null) {
-      return const SizedBox();
-    }
-    return AnimatedImage(
-      image: image,
-      fit: BoxFit.cover,
-      width: double.infinity,
-      height: double.infinity,
+    // 监听 SR 完成通知：超分落盘后即时热替换（无需重进页面）。
+    return ValueListenableBuilder<int>(
+      valueListenable: CoverUpscaler.instance.version,
+      builder: (context, _, __) {
+        var image = _findImageProvider(comic);
+        if (image == null) {
+          return const SizedBox();
+        }
+        return AnimatedImage(
+          image: image,
+          fit: BoxFit.cover,
+          width: double.infinity,
+          height: double.infinity,
+        );
+      },
     );
   }
 

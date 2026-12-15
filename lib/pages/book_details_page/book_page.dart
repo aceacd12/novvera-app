@@ -10,6 +10,7 @@ import 'package:novvera/components/components.dart';
 import 'package:novvera/components/rich_comment_content.dart';
 import 'package:novvera/foundation/app.dart';
 import 'package:novvera/foundation/appdata.dart';
+import 'package:novvera/foundation/cover_upscaler.dart';
 import 'package:novvera/foundation/book_source/book_source.dart';
 import 'package:novvera/foundation/book_type.dart';
 import 'package:novvera/foundation/consts.dart';
@@ -1276,11 +1277,26 @@ class _BookPageLoadingPlaceHolder extends StatelessWidget {
   Widget buildImage(BuildContext context) {
     Widget child;
     if (cover != null) {
-      child = AnimatedImage(
-        image: CachedImageProvider(cover!, sourceKey: sourceKey, cid: cid),
-        width: double.infinity,
-        height: double.infinity,
-        fit: BoxFit.cover,
+      // 详情页大图：4x 超分档（渐进 2x → 4x），SR 落盘后即时热替换。
+      child = ValueListenableBuilder<int>(
+        valueListenable: CoverUpscaler.instance.version,
+        builder: (context, _, __) {
+          // 打开详情页即排队渐进超分（2x 快档 → 4x 终档），幂等。
+          CoverUpscaler.instance.enqueueProgressive(cover!);
+          final sr = CoverUpscaler.instance.lookupSync(cover!, scale: 4);
+          return AnimatedImage(
+            image: sr != null
+                ? FileImage(sr)
+                : CachedImageProvider(
+                    cover!,
+                    sourceKey: sourceKey,
+                    cid: cid,
+                  ),
+            width: double.infinity,
+            height: double.infinity,
+            fit: BoxFit.cover,
+          );
+        },
       );
     } else {
       child = const SizedBox();

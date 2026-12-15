@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
@@ -7,32 +6,38 @@ import 'dart:typed_data';
 import 'dart:math' show max, min;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:image/image.dart' as imgpkg;
 import 'package:novvera/foundation/app.dart';
 import 'package:novvera/foundation/log.dart';
+import 'package:novvera/foundation/novel_backend/novel_http.dart';
 
-/// 封面超分服务：Real-CUGAN pro-conservative 2x（ONNX 5.2MB 资产内置）。
+/// 封面/插画超分服务：Real-CUGAN 两级模型（2x 快档 + 4x 高清档，均内置）。
 ///
-/// 策略：封面 tile 首次可见时 enqueue → 串行队列后台处理：抓原图 →
-/// 解码 → 推理（onnxruntime 原生线程，UI 不卡）→ 存 JPEG 到 SR 缓存 →
-/// 之后所有渲染直接走缓存文件，零推理成本。失败/超时静默跳过（保留原图）。
+/// 渐进策略：原图立即显示（低延时）→ 后台 2x（列表瓦片，快档）→
+/// 详情页/大图按需 4x（终档，4K 级），每级完成通过 [version] 通知 UI
+/// 即时热替换。推理分块进行（峰值内存与倍率无关，真机已验证不触发
+/// 内存保护）。抓图走 AppDio（带 cookie 与 CF 处理）。
 class CoverUpscaler {
   CoverUpscaler._();
   static final CoverUpscaler instance = CoverUpscaler._();
 
-  static const _modelAsset = 'assets/models/rcugan_pro_2x.onnx';
+  static const _model2xAsset = 'assets/models/rcugan_pro_2x.onnx';
+  static const _model4xAsset = 'assets/models/rcugan_v3_4x.onnx';
   static const _srDirName = 'covers_sr';
   static const _maxCacheFiles = 500;
 
-  OrtSession? _session;
+  OrtSession? _session2x;
+  OrtSession? _session4x;
   final _pending = <String>{};
   final _done = <String>{};
-  final _queue = <String>[];
+  final _queue = <(String, int)>[];
   bool _draining = false;
 
-  /// 每完成一张 +1；UI 层可监听以触发重渲染。
+  NovelHttp? _http;
+  NovelHttp get _imgHttp => _http ??= NovelHttp();
+
+  /// 每完成一张 +1；UI 层用 ValueListenableBuilder 监听实现热替换。
   final ValueNotifier<int> version = ValueNotifier(0);
 
   Directory? _dir;
@@ -46,7 +51,6 @@ class CoverUpscaler {
   }
 
   String _hash(String url) {
-    // 简单稳定哈希：足够区分封面 URL。
     var h = 0x811c9dc5;
     for (final c in url.codeUnits) {
       h ^= c;
@@ -55,141 +59,134 @@ class CoverUpscaler {
     return h.toRadixString(36);
   }
 
-  Future<String> _srPath(String coverUrl) async {
+  Future<String> _srPath(String coverUrl, int scale) async {
     final dir = await _srDir();
-    return '${dir.path}/${_hash(coverUrl)}.jpg';
+    return '${dir.path}/${_hash(coverUrl)}_${scale}x.jpg';
   }
 
-  /// SR 缓存文件存在则返回（渲染方优先用它）。
-  Future<File?> lookup(String coverUrl) async {
+  /// SR 缓存查找：优先 [scale] 档；[fallback] 为真时允许复用另一档
+  /// （详情页 4x 未生成前可先显示 2x）。
+  File? lookupSync(String coverUrl, {int scale = 2, bool fallback = true}) {
     if (coverUrl.isEmpty) return null;
-    final path = await _srPath(coverUrl);
-    final f = File(path);
-    if (f.existsSync()) return f;
-    return null;
-  }
-
-  /// SR 缓存文件存在则返回（渲染方优先用它）。同步版（tile 渲染路径用）。
-  File? lookupSync(String coverUrl) {
-    if (coverUrl.isEmpty) return null;
-    final f = File('${App.dataPath}/$_srDirName/${_hash(coverUrl)}.jpg');
-    if (f.existsSync()) return f;
-    return null;
-  }
-
-  /// 是否已排队/已完成/已有缓存。
-  bool isHandled(String coverUrl) =>
-      coverUrl.isEmpty ||
-      _done.contains(coverUrl) ||
-      _pending.contains(coverUrl);
-
-  void enqueue(String coverUrl) {
-    if (coverUrl.isEmpty ||
-        isHandled(coverUrl) ||
-        _queue.contains(coverUrl)) {
-      return;
+    final candidates =
+        fallback ? (scale == 2 ? [2, 4] : [scale, 2]) : [scale];
+    for (final s in candidates) {
+      final f = File(
+          '${App.dataPath}/$_srDirName/${_hash(coverUrl)}_${s}x.jpg');
+      if (f.existsSync()) return f;
     }
-    _pending.add(coverUrl);
-    _queue.add(coverUrl);
+    return null;
+  }
+
+  /// 清理旧版无倍率后缀的黑图缓存（0.x 版 bug 遗留，避免被误命中）。
+  Future<void> purgeLegacyCache() async {
+    final dir = await _srDir();
+    for (final f in dir.listSync().whereType<File>()) {
+      final name = f.path.split('/').last;
+      if (!name.endsWith('_2x.jpg') && !name.endsWith('_4x.jpg')) {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+      }
+    }
+  }
+
+  bool isHandled(String coverUrl, int scale) =>
+      coverUrl.isEmpty ||
+      _done.contains('$coverUrl#$scale') ||
+      _pending.contains('$coverUrl#$scale');
+
+  void enqueue(String coverUrl, {int scale = 2}) {
+    final key = '$coverUrl#$scale';
+    if (coverUrl.isEmpty || isHandled(coverUrl, scale)) return;
+    _pending.add(key);
+    _queue.add((coverUrl, scale));
     unawaited(_drain());
+  }
+
+  /// 渐进式：先 2x（快档）再 4x（终档）。详情页/大图用。
+  void enqueueProgressive(String coverUrl) {
+    enqueue(coverUrl, scale: 2);
+    enqueue(coverUrl, scale: 4);
   }
 
   Future<void> _drain() async {
     if (_draining) return;
     _draining = true;
     try {
+      // 2x 档优先（列表先受益），4x 档其后。
+      _queue.sort((a, b) => a.$2.compareTo(b.$2));
       while (_queue.isNotEmpty) {
-        final url = _queue.removeAt(0);
+        final (url, scale) = _queue.removeAt(0);
         try {
-          await _upscale(url);
-          _done.add(url);
+          await _upscale(url, scale);
+          _done.add('$url#$scale');
           version.value++;
         } catch (e) {
-          Log.warning('CoverUpscaler', '$url: $e');
+          Log.warning('CoverUpscaler', '${scale}x $url: $e');
         }
-        _pending.remove(url);
+        _pending.remove('$url#$scale');
       }
     } finally {
       _draining = false;
     }
   }
 
-  Future<void> _ensureSession() async {
-    _session ??= await OnnxRuntime().createSessionFromAsset(_modelAsset);
+  Future<OrtSession> _ensureSession(int scale) async {
+    if (scale == 4) {
+      return _session4x ??=
+          await OnnxRuntime().createSessionFromAsset(_model4xAsset);
+    }
+    return _session2x ??=
+        await OnnxRuntime().createSessionFromAsset(_model2xAsset);
   }
 
-  Future<Uint8List?> _fetchOriginalAsync(String coverUrl) {
-    // 在 isolate 中运行：直接用 dart:io HttpClient。Referer 按图床分源：
-    // img.wenku8.com 要求 www.wenku8.net，其余用图片域名自身的站点根。
+  Future<Uint8List> _fetchOriginal(String coverUrl) async {
     final uri = Uri.parse(coverUrl);
     final referer = uri.host.contains('wenku8')
         ? 'https://www.wenku8.net/'
         : '${uri.scheme}://${uri.host}/';
-    final client = HttpClient();
-    client.userAgent =
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-    return client
-        .getUrl(uri)
-        .then((req) {
-          req.headers.set('Referer', referer);
-          return req.close();
-        })
-        .then((res) async {
-          if (res.statusCode != 200) {
-            throw 'cover fetch ${res.statusCode}';
-          }
-          final builder = BytesBuilder();
-          await for (final chunk in res) {
-            builder.add(chunk);
-          }
-          return builder.takeBytes();
-        })
-        .whenComplete(client.close)
-        .timeout(const Duration(seconds: 20));
+    final bytes =
+        await _imgHttp.getBytes(coverUrl, headers: {'Referer': referer});
+    if (bytes.isEmpty) throw 'cover fetch empty';
+    return bytes;
   }
 
-  Future<void> _upscale(String coverUrl) async {
-    Log.info('CoverUpscaler', 'sr: start $coverUrl');
-    await _ensureSession();
-    Log.info('CoverUpscaler', 'sr: session ready');
-    final origBytes = await _fetchOriginalAsync(coverUrl);
-    Log.info('CoverUpscaler', 'sr: fetched ${origBytes?.length ?? 0} bytes');
-    if (origBytes == null) throw 'cover fetch failed';
-    // 解码原始 RGBA（isolate，纯 CPU）。
+  Future<void> _upscale(String coverUrl, int scale) async {
+    final session = await _ensureSession(scale);
+    final origBytes = await _fetchOriginal(coverUrl);
     final src = await Isolate.run(() => _decodeRgba(origBytes));
-    Log.info('CoverUpscaler', 'sr: decoded ${src.width}x${src.height}');
-    final outW = src.width * 2, outH = src.height * 2;
-    final canvas = Uint8List(outW * outH * 3);    // 分块推理：块 112x160 + 16px 重叠上下文。全图 fp32 推理的中间张量
-    // 峰值 200-400MB，会触发移动端内存保护把 app 杀掉重启（骁龙 7 系真机
-    // 实测）；fp16 + 小块把单次峰值压到 ~10-30MB。
-    const tileW = 112, tileH = 160, ov = 16;
+    final outW = src.width * scale, outH = src.height * scale;
+    final canvas = Uint8List(outW * outH * 3);
+    // 分块：2x 用 112x160 块，4x 用 80x112 块（控制单块峰值内存，
+    // 真机验证：不分块的全图 fp32 推理会到 200-400MB 触发内存保护）。
+    final tileW = scale == 4 ? 80 : 112;
+    final tileH = scale == 4 ? 112 : 160;
+    const ov = 16;
     for (var ty = 0; ty < src.height; ty += tileH) {
       for (var tx = 0; tx < src.width; tx += tileW) {
         final sx0 = max(0, tx - ov), sy0 = max(0, ty - ov);
         final sx1 = min(src.width, tx + tileW + ov);
         final sy1 = min(src.height, ty + tileH + ov);
-        final tile = await Isolate.run(() => _tileTensor(
-            src.rgba, src.width, src.height, sx0, sy0, sx1, sy1));
+        final tile = await Isolate.run(() =>
+            _tileTensor(src.rgba, src.width, src.height, sx0, sy0, sx1, sy1,
+                scale));
         final inputs = <String, OrtValue>{
-          'image': await OrtValue.fromList(
-            tile.flat,
-            [1, 3, tile.ph, tile.pw],
-          ),
+          'image':
+              await OrtValue.fromList(tile.flat, [1, 3, tile.ph, tile.pw]),
           'alpha': await OrtValue.fromList([1.0], []),
         };
-        final outputs = await _session!.run(inputs);
+        final outputs = await session.run(inputs);
         final outValue = outputs['output'];
         if (outValue == null) throw 'model output missing';
         final flat = await outValue.asFlattenedList();
-        // 核心 region（输出空间）直写画布。注意：canvas 的改写必须在主
-        // isolate 内执行——Isolate.run 的闭包拿到的是深拷贝，改动不回传
-        // （曾导致全部 SR 封面输出纯黑）。写 725KB 仅 ~5ms，无需隔离。
-        final coreX0 = max(0, tx * 2), coreY0 = max(0, ty * 2);
-        final coreX1 = min(outW, (tx + tileW) * 2);
-        final coreY1 = min(outH, (ty + tileH) * 2);
-        _composite(flat, tile.pw, tile.ph, tile.outX0, tile.outY0, coreX0,
-            coreY0, coreX1, coreY1, canvas, outW);
+        // composite 必须在主 isolate 内执行：Isolate.run 的闭包拿到的是
+        // 深拷贝，改写不回传（曾导致全部 SR 输出纯黑）。
+        final coreX0 = max(0, tx * scale), coreY0 = max(0, ty * scale);
+        final coreX1 = min(outW, (tx + tileW) * scale);
+        final coreY1 = min(outH, (ty + tileH) * scale);
+        _composite(flat, tile.pw * scale, tile.ph * scale, tile.outX0,
+            tile.outY0, coreX0, coreY0, coreX1, coreY1, canvas, outW);
         await outValue.dispose();
         for (final t in inputs.values) {
           await t.dispose();
@@ -197,8 +194,7 @@ class CoverUpscaler {
       }
     }
     final jpg = await Isolate.run(() => _encodeRgba(canvas, outW, outH));
-    Log.info('CoverUpscaler', 'sr: encoded ${jpg.length} bytes');
-    final path = await _srPath(coverUrl);
+    final path = await _srPath(coverUrl, scale);
     final f = File(path);
     await f.parent.create(recursive: true);
     await f.writeAsBytes(jpg, flush: true);
@@ -256,10 +252,10 @@ _SrcImage _decodeRgba(Uint8List bytes) {
   return _SrcImage(rgba, im.width, im.height);
 }
 
-/// 切出 [sx0,sy0)-[sx1,sy1) 块（含 4 倍数 padding，填白），NCHW 0-1。
-/// outX0/outY0 = 该块左上角在 2x 输出画布上的坐标。
+/// 切出源块（含 4 倍数 padding 填白），NCHW 0-1。
+/// outX0/outY0 = 块左上角在 scale 倍输出画布上的坐标。
 _Tile _tileTensor(Uint8List rgba, int srcW, int srcH, int sx0, int sy0,
-    int sx1, int sy1) {
+    int sx1, int sy1, int scale) {
   final w = sx1 - sx0;
   final h = sy1 - sy0;
   final pw = (w + 3) ~/ 4 * 4;
@@ -268,7 +264,7 @@ _Tile _tileTensor(Uint8List rgba, int srcW, int srcH, int sx0, int sy0,
   for (var c = 0; c < 3; c++) {
     final plane = c * ph * pw;
     for (var i = 0; i < ph * pw; i++) {
-      flat[plane + i] = 1.0; // 白底
+      flat[plane + i] = 1.0;
     }
   }
   for (var y = 0; y < h; y++) {
@@ -280,23 +276,22 @@ _Tile _tileTensor(Uint8List rgba, int srcW, int srcH, int sx0, int sy0,
       flat[2 * ph * pw + base] = rgba[si + 2] / 255.0;
     }
   }
-  return _Tile(flat, pw, ph, sx0 * 2, sy0 * 2);
+  return _Tile(flat, pw, ph, sx0 * scale, sy0 * scale);
 }
 
-/// 把模型输出（NCHW uint8，2x 于 tile 尺寸）的核心区写进 RGB 画布。
-/// 模型输出覆盖整个 padded tile；核心区从 tile 内 (max(0,ov)-offset) 起。
-void _composite(List flat, int pw, int ph, int outX0, int outY0, int coreX0,
+/// 把模型输出（uint8 NCHW，scale 倍于 tile 源尺寸）的核心区写进 RGB 画布。
+/// [tw]/[th] = tile 输出尺寸（输入块尺寸 × scale），NCHW 各通道平面长 th*tw。
+void _composite(List flat, int tw, int th, int outX0, int outY0, int coreX0,
     int coreY0, int coreX1, int coreY1, Uint8List canvas, int canvasW) {
-  final planeLen = ph * pw;
-  // 模型输出坐标 → 画布坐标：tile 输出左上 = (outX0, outY0)。
+  final planeLen = th * tw;
   for (var y = coreY0; y < coreY1; y++) {
-    final ty = y - outY0; // 在 tile 输出中的 y
-    if (ty < 0 || ty >= ph * 2) continue;
+    final ty = y - outY0;
+    if (ty < 0 || ty >= th) continue;
     for (var x = coreX0; x < coreX1; x++) {
       final tx = x - outX0;
-      if (tx < 0 || tx >= pw * 2) continue;
+      if (tx < 0 || tx >= tw) continue;
       final di = (y * canvasW + x) * 3;
-      final srcBase = ty * pw * 2 + tx;
+      final srcBase = ty * tw + tx;
       canvas[di] = (flat[srcBase] as num).toInt();
       canvas[di + 1] = (flat[planeLen + srcBase] as num).toInt();
       canvas[di + 2] = (flat[2 * planeLen + srcBase] as num).toInt();
@@ -304,7 +299,7 @@ void _composite(List flat, int pw, int ph, int outX0, int outY0, int coreX0,
   }
 }
 
-/// RGBA(uint8) 画布 → JPEG。
+/// RGB(uint8) 画布 → JPEG。
 Uint8List _encodeRgba(Uint8List rgb, int w, int h) {
   final out = imgpkg.Image(width: w, height: h);
   for (var y = 0; y < h; y++) {
