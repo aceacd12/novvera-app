@@ -119,9 +119,12 @@ class CoverUpscaler {
   }
 
   Future<Uint8List?> _fetchOriginalAsync(String coverUrl) {
-    // 在 isolate 中运行：直接用 dart:io HttpClient（带 UA/Referer），
-    // 不依赖主 isolate 的 Dio 会话。
+    // 在 isolate 中运行：直接用 dart:io HttpClient。Referer 按图床分源：
+    // img.wenku8.com 要求 www.wenku8.net，其余用图片域名自身的站点根。
     final uri = Uri.parse(coverUrl);
+    final referer = uri.host.contains('wenku8')
+        ? 'https://www.wenku8.net/'
+        : '${uri.scheme}://${uri.host}/';
     final client = HttpClient();
     client.userAgent =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -129,7 +132,7 @@ class CoverUpscaler {
     return client
         .getUrl(uri)
         .then((req) {
-          req.headers.set('Referer', '${uri.scheme}://${uri.host}/');
+          req.headers.set('Referer', referer);
           return req.close();
         })
         .then((res) async {
@@ -179,12 +182,14 @@ class CoverUpscaler {
         final outValue = outputs['output'];
         if (outValue == null) throw 'model output missing';
         final flat = await outValue.asFlattenedList();
-        // 核心 region（输出空间）直写画布；重叠区只作模型上下文。
+        // 核心 region（输出空间）直写画布。注意：canvas 的改写必须在主
+        // isolate 内执行——Isolate.run 的闭包拿到的是深拷贝，改动不回传
+        // （曾导致全部 SR 封面输出纯黑）。写 725KB 仅 ~5ms，无需隔离。
         final coreX0 = max(0, tx * 2), coreY0 = max(0, ty * 2);
         final coreX1 = min(outW, (tx + tileW) * 2);
         final coreY1 = min(outH, (ty + tileH) * 2);
-        await Isolate.run(() => _composite(flat, tile.pw, tile.ph, tile.outX0,
-            tile.outY0, coreX0, coreY0, coreX1, coreY1, canvas, outW));
+        _composite(flat, tile.pw, tile.ph, tile.outX0, tile.outY0, coreX0,
+            coreY0, coreX1, coreY1, canvas, outW);
         await outValue.dispose();
         for (final t in inputs.values) {
           await t.dispose();
