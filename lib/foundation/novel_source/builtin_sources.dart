@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:novvera/foundation/appdata.dart';
 import 'package:novvera/foundation/book_source/book_source.dart';
 import 'package:novvera/foundation/consts.dart';
@@ -531,6 +533,16 @@ Future<Res<BookDetails>> _loadBookInfo(String source, String id) async {
       }
     }
 
+    // 记录章节阅读顺序，供 loadNovelChapter 的下一章预取。
+    final chapterOrder = <String>[];
+    for (final chs in grouped.values) {
+      chapterOrder.addAll(chs.keys);
+    }
+    _novelChapterOrder['$source/$id'] = chapterOrder;
+    if (_novelChapterOrder.length > 12) {
+      _novelChapterOrder.remove(_novelChapterOrder.keys.first);
+    }
+
     final details = BookDetails.fromJson({
       'title': title,
       'subtitle': authorRaw,
@@ -550,6 +562,42 @@ Future<Res<BookDetails>> _loadBookInfo(String source, String id) async {
   }
 }
 
+/// 已加载章节顺序（source/aid → 按阅读顺序的 epId 列表），供下一章预取。
+final _novelChapterOrder = <String, List<String>>{};
+
+/// 章节原始数据预取缓存（source/aid/epId → 章节负载，LRU 上限 6）。
+final _novelChapterPayloadCache = <String, Map<String, dynamic>>{};
+
+/// 预取 [epId] 的下一章：后台拉取原始负载进缓存，翻章时零网络等待。
+void _prefetchNextNovelChapter(String source, String aid, String epId) {
+  final order = _novelChapterOrder['$source/$aid'];
+  if (order == null) return;
+  final idx = order.indexOf(epId);
+  if (idx < 0 || idx + 1 >= order.length) return;
+  final next = order[idx + 1];
+  final key = '$source/$aid/$next';
+  if (_novelChapterPayloadCache.containsKey(key)) return;
+  final parts = next.split('-');
+  final vol = int.tryParse(parts[0]);
+  final chap = int.tryParse(parts.sublist(1).join('-'));
+  if (vol == null || chap == null) return;
+  unawaited(
+    NovelApiClient.instance
+        .get(
+          source,
+          '/books/$aid/chapters/$vol/$chap',
+          query: {'fmt': 'utf8', 'json': true},
+        )
+        .then((d) {
+          _novelChapterPayloadCache[key] = d;
+          while (_novelChapterPayloadCache.length > 6) {
+            _novelChapterPayloadCache
+                .remove(_novelChapterPayloadCache.keys.first);
+          }
+        }).catchError((_) {}),
+  );
+}
+
 /// Fetch chapter text+images. [epId] is `"vol-chap"`.
 Future<Res<Map<String, dynamic>>> loadNovelChapter(
   String source,
@@ -566,11 +614,22 @@ Future<Res<Map<String, dynamic>>> loadNovelChapter(
     if (vol == null || chap == null) {
       return Res.error('Invalid chapter id: $epId');
     }
+    final cacheKey = '$source/$aid/$epId';
+    final cached = _novelChapterPayloadCache.remove(cacheKey);
+    if (cached != null) {
+      _prefetchNextNovelChapter(source, aid, epId);
+      return Res(cached);
+    }
     final data = await NovelApiClient.instance.get(
       source,
       '/books/$aid/chapters/$vol/$chap',
       query: {'fmt': 'utf8', 'json': true},
     );
+    _novelChapterPayloadCache[cacheKey] = data;
+    while (_novelChapterPayloadCache.length > 6) {
+      _novelChapterPayloadCache.remove(_novelChapterPayloadCache.keys.first);
+    }
+    _prefetchNextNovelChapter(source, aid, epId);
     return Res(data);
   } catch (e) {
     return Res.error(e.toString());

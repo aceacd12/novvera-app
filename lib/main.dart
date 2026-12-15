@@ -172,6 +172,34 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
       ),
       fontFamily: font,
       fontFamilyFallback: fallback,
+      // 精致化：统一卡片/弹层形态、弱化分隔线、收敛点击水波。
+      visualDensity: VisualDensity.comfortable,
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: brightness == Brightness.dark
+            ? const Color(0xFF211F26)
+            : const Color(0xFFF7F2FA),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        margin: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      ),
+      dialogTheme: DialogThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        barrierColor: Colors.black54,
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        ),
+        showDragHandle: true,
+      ),
+      dividerTheme: DividerThemeData(
+        color: brightness == Brightness.dark
+            ? Colors.white12
+            : Colors.black.withValues(alpha: 0.08),
+        thickness: 0.6,
+        space: 1,
+      ),
+      splashFactory: InkRipple.splashFactory,
     );
   }
 

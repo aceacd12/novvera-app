@@ -216,6 +216,10 @@ class BookTile extends StatelessWidget {
     if (image == null) {
       return const SizedBox();
     }
+    // 封面按展示宽度的 2 倍解码（约 440px），避免整图解码造成的内存峰值
+    // 与列表滚动掉帧；详情页大图不受影响（provider 每次调用独立构造）。
+    final cacheWidth = (MediaQuery.devicePixelRatioOf(context) * 220).round();
+    image = ResizeImage.resizeIfNeeded(cacheWidth, null, image);
     return AnimatedImage(
       image: image,
       fit: BoxFit.cover,
