@@ -1,7 +1,11 @@
 ﻿import 'dart:async';
+import 'dart:convert';
+import 'dart:developer' as developer;
+import 'dart:io';
 import 'package:desktop_webview_window/desktop_webview_window.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flex_seed_scheme/flex_seed_scheme.dart';
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -14,6 +18,7 @@ import 'components/components.dart';
 import 'components/window_frame.dart';
 import 'foundation/app.dart';
 import 'foundation/appdata.dart';
+import 'foundation/cover_upscaler.dart';
 import 'headless.dart';
 import 'init.dart';
 
@@ -23,6 +28,30 @@ void main(List<String> args) {
     return;
   }
   if (runWebViewTitleBarWidget(args)) return;
+  // debug 构建注册 SR 冒烟扩展：VM Service RPC 直测超分全链
+  // （ext.novvera.srTest?url=...），绕过 UI 导航限制。
+  if (kDebugMode) {
+    developer.registerExtension('ext.novvera.srTest', (method, params) async {
+    final url = params['url'] ??
+        'https://www.linovelib.com/files/article/image/2/2014/2014s.jpg';
+    final sw = Stopwatch()..start();
+    CoverUpscaler.instance.enqueue(url);
+    File? f;
+    for (var i = 0; i < 40; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      f = CoverUpscaler.instance.lookupSync(url);
+      if (f != null && f.lengthSync() > 0) break;
+    }
+    sw.stop();
+    return developer.ServiceExtensionResponse.result(json.encode({
+      'url': url,
+      'srFile': f?.path,
+      'size': f?.lengthSync(),
+      'elapsedMs': sw.elapsedMilliseconds,
+      'ok': f != null && (f?.lengthSync() ?? 0) > 0,
+    }));
+  });
+  }
   overrideIO(() {
     runZonedGuarded(() async {
       WidgetsFlutterBinding.ensureInitialized();
