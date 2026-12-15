@@ -373,26 +373,30 @@ class _BookPageState extends LoadingState<BookPage, BookDetails>
                 height: 144,
                 width: 144 * 0.72,
                 clipBehavior: Clip.antiAlias,
-                child: ValueListenableBuilder<int>(
-                  valueListenable:
-                      CoverUpscaler.instance.versionOf(_displayCover),
-                  builder: (context, _, __) {
-                    final url = _displayCover;
-                    CoverUpscaler.instance.enqueueProgressive(url,
-                        sourceKey: book.sourceKey, cid: book.id);
-                    final sr = CoverUpscaler.instance.lookupSync(url, scale: 4);
-                    return AnimatedImage(
-                      image: sr != null
-                          ? FileImage(sr)
-                          : CachedImageProvider(
-                              url,
-                              sourceKey: book.sourceKey,
-                              cid: book.id,
-                            ),
-                      width: double.infinity,
-                      height: double.infinity,
-                    );
-                  },
+                child: CoverSrProbe(
+                  url: _displayCover,
+                  child: ValueListenableBuilder<int>(
+                    valueListenable:
+                        CoverUpscaler.instance.versionOf(_displayCover),
+                    builder: (context, _, __) {
+                      final url = _displayCover;
+                      CoverUpscaler.instance.enqueueProgressive(url,
+                          sourceKey: book.sourceKey, cid: book.id);
+                      final sr =
+                          CoverUpscaler.instance.lookupSync(url, scale: 4);
+                      return AnimatedImage(
+                        image: sr != null
+                            ? FileImage(sr)
+                            : CachedImageProvider(
+                                url,
+                                sourceKey: book.sourceKey,
+                                cid: book.id,
+                              ),
+                        width: double.infinity,
+                        height: double.infinity,
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
@@ -1300,26 +1304,29 @@ class _BookPageLoadingPlaceHolder extends StatelessWidget {
     Widget child;
     if (cover != null) {
       // 详情页大图：4x 超分档（渐进 2x → 4x），SR 落盘后即时热替换。
-      child = ValueListenableBuilder<int>(
-        valueListenable: CoverUpscaler.instance.versionOf(cover!),
-        builder: (context, _, __) {
-          // 打开详情页即排队渐进超分（2x 快档 → 4x 终档），幂等。
-          CoverUpscaler.instance.enqueueProgressive(cover!,
-              sourceKey: sourceKey, cid: cid);
-          final sr = CoverUpscaler.instance.lookupSync(cover!, scale: 4);
-          return AnimatedImage(
-            image: sr != null
-                ? FileImage(sr)
-                : CachedImageProvider(
-                    cover!,
-                    sourceKey: sourceKey,
-                    cid: cid,
-                  ),
-            width: double.infinity,
-            height: double.infinity,
-            fit: BoxFit.cover,
-          );
-        },
+      child = CoverSrProbe(
+        url: cover!,
+        child: ValueListenableBuilder<int>(
+          valueListenable: CoverUpscaler.instance.versionOf(cover!),
+          builder: (context, _, __) {
+            // 打开详情页即排队渐进超分（2x 快档 → 4x 终档），幂等。
+            CoverUpscaler.instance.enqueueProgressive(cover!,
+                sourceKey: sourceKey, cid: cid);
+            final sr = CoverUpscaler.instance.lookupSync(cover!, scale: 4);
+            return AnimatedImage(
+              image: sr != null
+                  ? FileImage(sr)
+                  : CachedImageProvider(
+                      cover!,
+                      sourceKey: sourceKey,
+                      cid: cid,
+                    ),
+              width: double.infinity,
+              height: double.infinity,
+              fit: BoxFit.cover,
+            );
+          },
+        ),
       );
     } else {
       child = const SizedBox();

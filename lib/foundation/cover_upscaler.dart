@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'dart:ui' show Rect;
 
 import 'dart:math' show max, min;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:image/image.dart' as imgpkg;
 import 'package:novvera/foundation/app.dart';
@@ -42,6 +44,124 @@ class CoverUpscaler {
   /// 某个封面 URL 专属的完成通知器：只有该 URL 的 SR 落盘才触发重建。
   ValueNotifier<int> versionOf(String coverUrl) =>
       _urlVersions.putIfAbsent(coverUrl, () => ValueNotifier<int>(0));
+
+  // ---- 可见性驱动调度：可见优先 + 静止边界向下预取 N 张 ----
+  /// 静止时最后一张可见图往下最多预取的张数（3~5）。
+  static const int prefetchBoundary = 3;
+
+  final Map<int, _CoverProbe> _probes = {};
+  int _nextProbeId = 0;
+
+  Set<String> _visibleUrls = {};
+  Map<String, double> _probeTops = {};
+  double? _lastVisibleBottom;
+  Set<String> _prefetchAllowed = {};
+  Set<String> _prevVisible = {};
+  double? _prevLastBottom;
+  Timer? _visTimer;
+
+  /// 由 UI 探针注册：rect 返回该组件在屏幕坐标中的矩形（不可用返回 null），
+  /// active 表示所在路由是否为当前页面。
+  int registerProbe(
+      String url, Rect? Function() rect, bool Function() active) {
+    final id = _nextProbeId++;
+    _probes[id] = _CoverProbe(url, rect, active);
+    _ensureVisTimer();
+    return id;
+  }
+
+  void unregisterProbe(int id) {
+    _probes.remove(id);
+  }
+
+  void _ensureVisTimer() {
+    if (_queue.isEmpty) {
+      _visTimer?.cancel();
+      _visTimer = null;
+      return;
+    }
+    _visTimer ??= Timer.periodic(const Duration(milliseconds: 400), (_) {
+      if (_queue.isEmpty) {
+        _visTimer?.cancel();
+        _visTimer = null;
+        return;
+      }
+      _recheckVisibility();
+      if (!_draining) unawaited(_drain());
+    });
+  }
+
+  void _recheckVisibility() {
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return;
+    final v = views.first;
+    final size = v.physicalSize / v.devicePixelRatio;
+    final screen = Rect.fromLTWH(0, 0, size.width, size.height);
+    final vis = <String>{};
+    final tops = <String, double>{};
+    double? lastBottom;
+    for (final p in _probes.values) {
+      if (!p.active()) continue;
+      final r = p.rect();
+      if (r == null || r.isEmpty) continue;
+      final prevTop = tops[p.url];
+      if (prevTop == null || r.top < prevTop) tops[p.url] = r.top;
+      if (r.overlaps(screen)) {
+        vis.add(p.url);
+        if (lastBottom == null || r.bottom > lastBottom) lastBottom = r.bottom;
+      }
+    }
+    _visibleUrls = vis;
+    _probeTops = tops;
+    _lastVisibleBottom = lastBottom;
+    if (!setEquals(vis, _prevVisible) || lastBottom != _prevLastBottom) {
+      _prevVisible = {...vis};
+      _prevLastBottom = lastBottom;
+      // 静止边界：最后一张可见图之下、按位置最近的 N 张。
+      final below = <(String, double)>[];
+      if (lastBottom != null) {
+        for (final job in _queue) {
+          final t = tops[job.$1];
+          if (t != null && t >= lastBottom - 1) below.add((job.$1, t));
+        }
+        below.sort((a, b) => a.$2.compareTo(b.$2));
+      }
+      _prefetchAllowed =
+          below.take(prefetchBoundary).map((e) => e.$1).toSet();
+    }
+  }
+
+  /// 挑下一个要重绘的任务：
+  /// 1) 可见项优先（从上往下）；
+  /// 2) 静止时只允许边界内向下预取的 N 张；
+  /// 3) 其余（滚动出屏/切栏后不可见的）挂起不动，等再次可见。
+  (String, int, String?, String?)? _pickNext() {
+    if (_queue.isEmpty) return null;
+    if (_probes.isEmpty) {
+      // 无 UI 探针（如 VM service 直接调用）时退化为 FIFO。
+      return _queue.removeAt(0);
+    }
+    _recheckVisibility();
+    int? bestIdx;
+    var bestTop = double.infinity;
+    for (var i = 0; i < _queue.length; i++) {
+      final url = _queue[i].$1;
+      if (_visibleUrls.contains(url)) {
+        final top = _probeTops[url] ?? double.infinity;
+        if (top < bestTop) {
+          bestTop = top;
+          bestIdx = i;
+        }
+      }
+    }
+    if (bestIdx != null) return _queue.removeAt(bestIdx);
+    for (var i = 0; i < _queue.length; i++) {
+      if (_prefetchAllowed.contains(_queue[i].$1)) {
+        return _queue.removeAt(i);
+      }
+    }
+    return null;
+  }
 
   Directory? _dir;
   Future<Directory> _srDir() async {
@@ -112,6 +232,7 @@ class CoverUpscaler {
     _pending.add(key);
     _queue.add((coverUrl, scale, sourceKey, cid));
     unawaited(_drain());
+    _ensureVisTimer();
   }
 
   /// 渐进式：先 2x（快档）再 4x（终档）。详情页/大图用。
@@ -124,10 +245,14 @@ class CoverUpscaler {
     if (_draining) return;
     _draining = true;
     try {
-      // 2x 档优先（列表先受益），4x 档其后。
-      _queue.sort((a, b) => a.$2.compareTo(b.$2));
-      while (_queue.isNotEmpty) {
-        final (url, scale, sourceKey, cid) = _queue.removeAt(0);
+      while (true) {
+        final job = _pickNext();
+        if (job == null) break;
+        final (url, scale, sourceKey, cid) = job;
+        if (kDebugMode) {
+          Log.info('CoverUpscaler',
+              'sr: pick ${scale}x ${url.split('/').last} visible=${_visibleUrls.length} queue=${_queue.length}');
+        }
         try {
           await _upscale(url, scale, sourceKey, cid);
           _done.add('$url#$scale');
@@ -141,6 +266,10 @@ class CoverUpscaler {
       }
     } finally {
       _draining = false;
+    }
+    // 队列里还有挂起任务（不在可见区/边界外）时保持可见性巡检。
+    if (_queue.isNotEmpty) {
+      _ensureVisTimer();
     }
   }
 
@@ -229,6 +358,13 @@ class CoverUpscaler {
       }
     }
   }
+}
+
+class _CoverProbe {
+  const _CoverProbe(this.url, this.rect, this.active);
+  final String url;
+  final Rect? Function() rect;
+  final bool Function() active;
 }
 
 class _SrcImage {

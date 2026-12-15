@@ -43,6 +43,70 @@ ImageProvider? _findImageProvider(Book comic) {
   return image;
 }
 
+/// 封面可见性探针：把组件在屏幕中的矩形上报给 CoverUpscaler，
+/// 驱动「可见优先 + 静止边界预取」调度。
+class CoverSrProbe extends StatefulWidget {
+  const CoverSrProbe({super.key, required this.url, required this.child});
+
+  final String url;
+  final Widget child;
+
+  @override
+  State<CoverSrProbe> createState() => _CoverSrProbeState();
+}
+
+class _CoverSrProbeState extends State<CoverSrProbe> {
+  int? _probeId;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _register();
+    });
+  }
+
+  void _register() {
+    _probeId ??= CoverUpscaler.instance.registerProbe(
+      widget.url,
+      () {
+        if (!mounted) return null;
+        final ro = context.findRenderObject();
+        if (ro is! RenderBox || !ro.attached || !ro.hasSize) return null;
+        return ro.localToGlobal(Offset.zero) & ro.size;
+      },
+      () => mounted && (ModalRoute.of(context)?.isCurrent ?? true),
+    );
+  }
+
+  void _unregister() {
+    final id = _probeId;
+    if (id != null) {
+      CoverUpscaler.instance.unregisterProbe(id);
+      _probeId = null;
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant CoverSrProbe oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _unregister();
+      _register();
+    }
+  }
+
+  @override
+  void dispose() {
+    _unregister();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 class BookTile extends StatelessWidget {
   const BookTile({
     super.key,
@@ -233,7 +297,9 @@ class BookTile extends StatelessWidget {
 
   Widget buildImage(BuildContext context) {
     // 监听该封面 URL 的 SR 完成通知：只重建这一张，落盘即热替换。
-    return ValueListenableBuilder<int>(
+    return CoverSrProbe(
+      url: comic.cover,
+      child: ValueListenableBuilder<int>(
       valueListenable: CoverUpscaler.instance.versionOf(comic.cover),
       builder: (context, _, __) {
         var image = _findImageProvider(comic);
@@ -247,6 +313,7 @@ class BookTile extends StatelessWidget {
           height: double.infinity,
         );
       },
+      ),
     );
   }
 
@@ -1718,20 +1785,23 @@ class SimpleBookTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // 首页 History / 聚合搜索等用 SimpleBookTile：同样接 SR 热替换。
-    Widget child = ValueListenableBuilder<int>(
-      valueListenable: CoverUpscaler.instance.versionOf(comic.cover),
-      builder: (context, _, __) {
-        var image = _findImageProvider(comic);
-        return image == null
-            ? const SizedBox()
-            : AnimatedImage(
-                image: image,
-                width: double.infinity,
-                height: double.infinity,
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.medium,
-              );
-      },
+    Widget child = CoverSrProbe(
+      url: comic.cover,
+      child: ValueListenableBuilder<int>(
+        valueListenable: CoverUpscaler.instance.versionOf(comic.cover),
+        builder: (context, _, __) {
+          var image = _findImageProvider(comic);
+          return image == null
+              ? const SizedBox()
+              : AnimatedImage(
+                  image: image,
+                  width: double.infinity,
+                  height: double.infinity,
+                  fit: BoxFit.cover,
+                  filterQuality: FilterQuality.medium,
+                );
+        },
+      ),
     );
 
     child = Container(
